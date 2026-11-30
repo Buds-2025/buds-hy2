@@ -250,7 +250,7 @@ get_spki_pin() (
 
 status() {
     echo -e "\n  ${C_BAR}  ${C_WHITE}服务运行状态与 UDP 端口监听 · SERVICE STATUS${C_RESET}\n"
-    local is_running=false
+    local is_running=false domain resolved_ip server_ip
     if has_systemd; then
         systemctl status hysteria-server --no-pager || true
         systemctl is-active --quiet hysteria-server 2>/dev/null && is_running=true
@@ -272,15 +272,30 @@ status() {
         fi
     fi
 
+    domain=$(get_domain)
+    echo -e "\n  ${C_SUBBAR}  ${C_ORANGE_BOLD}入口解析与可达性预检 · INGRESS & DNS CHECK${C_RESET}"
+    echo -e "     ${C_GRAY_MID}节点域名:${C_RESET} ${C_WHITE}${domain}${C_RESET} (本地监听 UDP ${C_CYAN}$(get_listen)${C_RESET} · 公网 UDP ${C_CYAN}$(get_public_ports)${C_RESET})"
+    if [[ -n "$domain" && "$domain" != "your.domain.com" && "$domain" != *.invalid ]]; then
+        resolved_ip=$(resolve_domain_ipv4 "$domain" || true)
+        if [[ -z "$resolved_ip" ]]; then
+            echo -e "     ${C_GRAY_MID}DNS 解析:${C_RESET} ${C_AMBER}暂未查到 IPv4 A 记录（请确认域名解析已生效）${C_RESET}"
+        elif is_cloudflare_proxy_ip "$resolved_ip"; then
+            echo -e "     ${C_GRAY_MID}DNS 解析:${C_RESET} ${C_RED}${resolved_ip} (检测到 Cloudflare 橙云代理！普通 HTTP 代理不转发任意 HY2 UDP 端口，请改为仅 DNS 灰云)${C_RESET}"
+        else
+            echo -e "     ${C_GRAY_MID}DNS 解析:${C_RESET} ${C_GREEN}${resolved_ip}${C_RESET} ${C_GRAY_MID}(外部握手可用 buds hy2 verify 实测)${C_RESET}"
+        fi
+    fi
+
     echo -e "\n  ${C_SUBBAR}  ${C_ORANGE_BOLD}证书信息与有效期 · CERTIFICATE INFO${C_RESET}"
     if [[ -f "${CONFIG_DIR}/server.crt" ]]; then
-        local cert_subject cert_enddate
+        local cert_subject cert_enddate lineage_name
         cert_subject=$(openssl x509 -in "${CONFIG_DIR}/server.crt" -noout -subject 2>/dev/null | sed 's/subject=//' || echo "未知")
         cert_enddate=$(openssl x509 -in "${CONFIG_DIR}/server.crt" -noout -enddate 2>/dev/null | sed 's/notAfter=//' || echo "未知")
         if is_cert_self_signed; then
             echo -e "     ${C_GRAY_MID}证书类型:${C_RESET} ${C_CYAN}自签名 ECC 证书 (SHA-256 指纹固定)${C_RESET}"
         else
-            echo -e "     ${C_GRAY_MID}证书类型:${C_RESET} ${C_GREEN}CA 签发证书${C_RESET}"
+            lineage_name=$(get_cert_lineage 2>/dev/null || true)
+            echo -e "     ${C_GRAY_MID}证书类型:${C_RESET} ${C_GREEN}CA 签发证书${C_RESET}${lineage_name:+ (续签证书名: ${lineage_name})}"
         fi
         echo -e "     ${C_GRAY_MID}证书主题:${C_RESET} ${cert_subject}"
         echo -e "     ${C_GRAY_MID}有效期限:${C_RESET} ${cert_enddate}"
@@ -288,7 +303,7 @@ status() {
         echo -e "     ${C_GRAY_MID}未检测到活动证书文件${C_RESET}"
     fi
 
-    echo -e "\n  ${C_SUBBAR}  ${C_ORANGE_BOLD}UDP 端口监听详情 · UDP LISTEN DETAILS${C_RESET}"
+    echo -e "\n  ${C_SUBBAR}  ${C_ORANGE_BOLD}UDP 端口监听与同机服务共存 · LISTENERS & COEXISTENCE${C_RESET}"
     local udp_found=false
     if command -v ss >/dev/null 2>&1; then
         if ss -ulpn 2>/dev/null | grep -q hysteria; then
@@ -304,6 +319,7 @@ status() {
     if [[ "$udp_found" != "true" ]]; then
         echo -e "     ${C_GRAY_MID}暂无活动 UDP 监听 (若刚启动请稍候 1-2 秒刷新)${C_RESET}"
     fi
+    inspect_web_coexistence "     " || true
     echo ""
 }
 
@@ -589,7 +605,10 @@ CLIENT_YAML_EOF
 sync_node_certificate() (
     set -euo pipefail
     umask 077
-    local domain=$1 dest=$2 lineage="/etc/letsencrypt/live/$1" work cert_pub key_pub
+    local domain=$1 dest=$2 cert_name=${3:-$1} lineage work cert_pub key_pub
+    [[ "$cert_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && "$cert_name" != *..* ]] ||
+        { echo "无效的 Certbot 证书名称：$cert_name" >&2; return 1; }
+    lineage="/etc/letsencrypt/live/$cert_name"
     [[ -z "${RENEWED_LINEAGE:-}" || "${RENEWED_LINEAGE%/}" == "$lineage" ]] || return 0
     [[ -s "$lineage/fullchain.pem" && -s "$lineage/privkey.pem" ]] ||
         { echo "找不到 $lineage 对应的证书和私钥，请核对 Certbot 的证书名称。" >&2; return 1; }
@@ -617,14 +636,32 @@ sync_node_certificate() (
 render_cert_hook() {
     printf '#!/usr/bin/env bash\n# buds-hy2 certificate deploy hook\n'
     declare -f sync_node_certificate
-    printf 'sync_node_certificate %q %q\n' "$1" "$CONFIG_DIR"
+    if [[ -n "${2:-}" && "$2" != "$1" ]]; then
+        printf 'sync_node_certificate %q %q %q\n' "$1" "$CONFIG_DIR" "$2"
+    else
+        printf 'sync_node_certificate %q %q\n' "$1" "$CONFIG_DIR"
+    fi
 }
 
 cert_hook_kind() {
-    local hook=$1 domain body
+    local hook=$1 domain name body fn_hash
     [[ -f "$hook" && ! -L "$hook" ]] || return 1
     domain=$(sed -nE 's/^sync_node_certificate ([A-Za-z0-9.-]+) .*/\1/p' "$hook")
-    if [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ ]] && cmp -s "$hook" <(render_cert_hook "$domain"); then echo current; return 0; fi
+    if [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ ]]; then
+        name=$(awk 'END {if (NF >= 4) print $4}' "$hook")
+        if [[ -n "$name" && "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] && cmp -s "$hook" <(render_cert_hook "$domain" "$name"); then
+            echo current; return 0
+        fi
+        if cmp -s "$hook" <(render_cert_hook "$domain"); then
+            echo current; return 0
+        fi
+        fn_hash=$(sed '1,2d;$d' "$hook" | openssl dgst -sha256 2>/dev/null | awk '{print tolower($NF)}') || fn_hash=""
+        if [[ "$fn_hash" == de1dad0895c9b6542b7919a9e6cb5a47f05a884b9453bad2364a8f8b244039f4 ]] &&
+            cmp -s <(head -n 2 "$hook") <(printf '#!/usr/bin/env bash\n# buds-hy2 certificate deploy hook\n') &&
+            cmp -s <(tail -n 1 "$hook") <(printf 'sync_node_certificate %q %q\n' "$domain" "$CONFIG_DIR"); then
+            echo current; return 0
+        fi
+    fi
     body=$(tail -n +6 "$hook" | openssl dgst -sha256) || return 1
     domain=$(sed -n '3s/^DOMAIN=//p' "$hook")
     if [[ "${body##* }" != 0f192c00ba10902391387e2ca43bb2ac8cdc316a513b688d10019918566954d5 || ! "$domain" =~ ^[a-zA-Z0-9.-]+$ ]] ||
@@ -634,25 +671,331 @@ cert_hook_kind() {
     echo legacy
 }
 
+get_cert_lineage() {
+    local fallback=${1:-} hook=/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh name=""
+    if [[ -f "$hook" && ! -L "$hook" ]]; then
+        name=$(awk 'END {if ($1 == "sync_node_certificate") print (NF >= 4 ? $4 : $2)}' "$hook" | tr -d "'\"" || true)
+        [[ -n "$name" ]] || name=$(sed -n '3s/^DOMAIN=//p' "$hook" | tr -d "'\"" || true)
+    fi
+    [[ -n "$name" ]] || name=${fallback:-$(get_domain)}
+    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && "$name" != *..* ]] || return 1
+    printf '%s\n' "$name"
+}
+
 write_cert_hook() (
-    local target=$1 domain=$2 stage
+    local target=$1 domain=$2 cert_name=${3:-$2} force=${4:-} stage
     [[ ! -L "$target" && ! -d "$target" ]] || return 1
-    if [[ -e "$target" ]] && ! cert_hook_kind "$target" >/dev/null; then
+    if [[ -e "$target" && "$force" != force ]] && ! cert_hook_kind "$target" >/dev/null; then
         echo "已保留已有续签钩子 $target，请核对其用途。" >&2; return 1
     fi
     stage=$(mktemp "${target}.XXXXXX") || return 1
     trap 'rm -f -- "$stage"' EXIT
-    render_cert_hook "$domain" > "$stage" && bash -n "$stage" && chmod 755 "$stage" && mv -f -- "$stage" "$target"
+    render_cert_hook "$domain" "$cert_name" > "$stage" && bash -n "$stage" && chmod 755 "$stage" && mv -f -- "$stage" "$target"
+)
+
+is_cloudflare_proxy_ip() {
+    local ip=${1:-} a b c d num cidr bits base o1 o2 o3 o4 net mask
+    if [[ "$ip" =~ ^(2606:4700:(0*:|[0-35-9a-f]|4[0-689a-f])|2400:cb00:|2803:f800:|2405:b500:|2405:8100:|2a06:98c0:|2c0f:f248:) ]]; then
+        return 0
+    fi
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    a=$((10#${BASH_REMATCH[1]})); b=$((10#${BASH_REMATCH[2]}))
+    c=$((10#${BASH_REMATCH[3]})); d=$((10#${BASH_REMATCH[4]}))
+    (( a <= 255 && b <= 255 && c <= 255 && d <= 255 )) || return 1
+    num=$(( (a << 24) | (b << 16) | (c << 8) | d ))
+    for cidr in 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 \
+        141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 \
+        197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 \
+        104.24.0.0/14 172.64.0.0/13 131.0.72.0/22; do
+        bits=${cidr#*/}; base=${cidr%/*}
+        IFS=. read -r o1 o2 o3 o4 <<< "$base"
+        net=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
+        mask=$(( -1 << (32 - bits) ))
+        if (( ((num ^ net) & mask) == 0 )); then return 0; fi
+    done
+    return 1
+}
+
+resolve_domain_ipv4() {
+    local target=$1 answer="" resolved=""
+    [[ -n "$target" ]] || return 1
+    if command -v getent >/dev/null 2>&1; then
+        answer=$(getent ahostsv4 "$target" 2>/dev/null || true)
+        resolved=$(printf '%s\n' "$answer" | awk 'NR==1 {print $1}')
+    fi
+    if [[ -z "$resolved" ]] && command -v dig >/dev/null 2>&1; then
+        answer=$(dig +time=2 +tries=1 +short A "$target" 2>/dev/null || true)
+        resolved=$(printf '%s\n' "$answer" | awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print; exit}')
+    fi
+    if [[ -z "$resolved" ]] && command -v host >/dev/null 2>&1; then
+        answer=$(host -W 2 -t A "$target" 2>/dev/null || true)
+        resolved=$(printf '%s\n' "$answer" | awk '/has address/ {print $4; exit}')
+    fi
+    if [[ -z "$resolved" ]] && command -v nslookup >/dev/null 2>&1; then
+        answer=$(nslookup "$target" 2>/dev/null || true)
+        resolved=$(printf '%s\n' "$answer" | awk '
+            /^Name:[[:space:]]/ {found=1}
+            found && /^Address([[:space:]][0-9]+)?:[[:space:]]/ {
+                sub(/^Address([[:space:]][0-9]+)?:[[:space:]]*/, "")
+                if ($1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $1; exit}
+            }')
+    fi
+    [[ -n "$resolved" ]] || return 1
+    printf '%s\n' "$resolved"
+}
+
+inspect_web_coexistence() {
+    local indent=${1:-"  "} raw="" summary
+    if command -v ss >/dev/null 2>&1; then
+        raw=$(ss -H -lnutp 2>/dev/null || true)
+    elif command -v netstat >/dev/null 2>&1; then
+        raw=$(netstat -lnutp 2>/dev/null || true)
+    fi
+    [[ -n "$raw" ]] || return 0
+    summary=$(awk -v indent="$indent" '
+        {
+            proto = tolower($1)
+            if (proto ~ /^(tcp|udp)[46]?$/) {
+                base_proto = substr(proto, 1, 3)
+                loc = ($1 ~ /^(tcp|udp)[46]?$/ && $2 ~ /^(LISTEN|UNCONN|[0-9]+)$/) ? ($2 ~ /^[0-9]+$/ ? $4 : $5) : $4
+            } else if ($1 ~ /^(LISTEN|UNCONN)$/) {
+                base_proto = "udp"
+                loc = $4
+            } else {
+                next
+            }
+            n = split(loc, parts, ":")
+            port = parts[n]
+            if (port != "80" && port != "443") next
+            fam = (loc ~ /^\[/ || proto ~ /6$/) ? "IPv6" : "IPv4"
+            owner = "未知进程"
+            if (match($0, /\("[^"]+"/)) {
+                owner = substr($0, RSTART + 2, RLENGTH - 3)
+            } else if (match($0, /[0-9]+\/[A-Za-z0-9_.-]+/)) {
+                owner = substr($0, RSTART, RLENGTH)
+                sub(/^[0-9]+\//, "", owner)
+            }
+            key = toupper(base_proto) " " port " (" fam ", " owner ")"
+            if (!seen[key]++) items[++count] = key
+            if (base_proto == "tcp") has_web = 1
+            if (base_proto == "udp" && port == "443" && owner != "hysteria") udp443_owner = owner
+        }
+        END {
+            if (count > 0) {
+                printf "%s同机 80/443 监听：", indent
+                for (i = 1; i <= count; i++) printf "%s%s", (i > 1 ? "；" : ""), items[i]
+                printf "\n"
+            }
+            if (has_web) {
+                printf "%s共存保护：现有 TCP 网站与证书保持原状，TCP 80/443 与同号 UDP 互不冲突。\n", indent
+            }
+            if (udp443_owner != "") {
+                printf "%s⚠ 冲突提示：UDP 443 已被 %s 占用（如 HTTP/3 QUIC），HY2 请选用其他空闲 UDP 端口。\n", indent, udp443_owner
+            }
+        }
+    ' <<< "$raw")
+    [[ -z "$summary" ]] || printf '%s\n' "$summary"
+}
+
+discover_matching_lineages() {
+    local domain=$1 live_root="/etc/letsencrypt/live" dir name cert key cert_pub key_pub enddate sans
+    [[ -d "$live_root" && ! -L "$live_root" ]] || return 0
+    for dir in "$live_root"/*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        name=$(basename "$dir")
+        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && "$name" != README && "$name" != *..* ]] || continue
+        cert="$dir/fullchain.pem"
+        key="$dir/privkey.pem"
+        [[ -s "$cert" && -s "$key" ]] || continue
+        cert_pub=$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null) || continue
+        key_pub=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) || continue
+        [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] || continue
+        openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || continue
+        openssl verify -partial_chain -trusted "$cert" -verify_hostname "$domain" "$cert" >/dev/null 2>&1 || continue
+        enddate=$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || echo "未知")
+        sans=$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null |
+            tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | paste -sd ',' - || true)
+        [[ -n "$sans" ]] || sans="$domain"
+        printf '%s|%s|%s\n' "$name" "$enddate" "$sans"
+    done
+}
+
+find_nginx_webroot() {
+    local target_domain=${1:-${DOMAIN:-}} root_dir="" file
+    local -a confs=()
+    for file in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf /etc/nginx/http.d/*.conf /etc/nginx/nginx.conf; do
+        [[ -f "$file" ]] && confs+=("$file")
+    done
+    if (( ${#confs[@]} > 0 )) && [[ -n "$target_domain" ]]; then
+        root_dir=$(awk -v dom="$(printf '%s' "$target_domain" | tr 'A-Z' 'a-z')" '
+            function check_block() {
+                if (matched && block_root != "") { print block_root; found = 1; exit }
+                matched = 0; block_root = ""
+            }
+            {
+                line = $0; sub(/#.*/, "", line)
+                if (line ~ /(^|[[:space:];{}])server[[:space:]]*\{/) { check_block(); in_srv = 1 }
+                if (in_srv && line ~ /^[[:space:]]*server_name[[:space:]]+/) {
+                    tmp = line; sub(/^[[:space:]]*server_name[[:space:]]+/, "", tmp); sub(/;.*/, "", tmp)
+                    n = split(tolower(tmp), names, /[[:space:]]+/)
+                    for (i = 1; i <= n; i++) {
+                        pat = names[i]
+                        if (pat == dom) matched = 1
+                        else if (substr(pat, 1, 2) == "*." && length(dom) > length(pat) - 1 &&
+                                 substr(dom, length(dom) - length(pat) + 2) == substr(pat, 2)) matched = 1
+                        else if (substr(pat, 1, 1) == "." && length(dom) > length(pat) &&
+                                 substr(dom, length(dom) - length(pat) + 1) == pat) matched = 1
+                    }
+                }
+                if (in_srv && line ~ /^[[:space:]]*root[[:space:]]+/) {
+                    tmp = line; sub(/^[[:space:]]*root[[:space:]]+/, "", tmp); sub(/;.*/, "", tmp)
+                    gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", tmp)
+                    if (tmp != "") block_root = tmp
+                }
+            }
+            END { if (!found) check_block() }
+        ' "${confs[@]}" 2>/dev/null | head -1)
+        if [[ -n "$root_dir" && -d "$root_dir" ]]; then
+            echo "$root_dir"
+            return 0
+        fi
+    fi
+    if (( ${#confs[@]} > 0 )); then
+        root_dir=$(grep -h -E '^[[:space:]]*root[[:space:]]+' "${confs[@]}" 2>/dev/null | head -1 | awk '{print $2}' | tr -d ';'\''"')
+        if [[ -n "$root_dir" && -d "$root_dir" ]]; then
+            echo "$root_dir"
+            return 0
+        fi
+    fi
+    local candidate
+    for candidate in "/var/lib/nginx/html" "/usr/share/nginx/html" "/var/www/localhost/htdocs" "/var/www/html" "/var/www"; do
+        if [[ -d "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    echo ""
+}
+
+verify_webroot_challenge() (
+    local domain=$1 webroot=$2 challenge_dir probe_name probe_val body code
+    [[ -n "$domain" && -d "$webroot" && ! -L "$webroot" ]] || return 1
+    challenge_dir="$webroot/.well-known/acme-challenge"
+    local created_wellknown=false created_challenge=false
+    [[ -d "$webroot/.well-known" ]] || created_wellknown=true
+    [[ -d "$challenge_dir" ]] || created_challenge=true
+    mkdir -p -m 0755 -- "$challenge_dir" 2>/dev/null || return 0
+    probe_name=".buds-check-$(openssl rand -hex 6 2>/dev/null || echo $$)"
+    probe_val="buds-acme-$(openssl rand -hex 8 2>/dev/null || echo ok)"
+    trap '
+        rm -f -- "$challenge_dir/$probe_name" 2>/dev/null || true
+        if [[ "$created_challenge" == true ]]; then rmdir -- "$challenge_dir" 2>/dev/null || true; fi
+        if [[ "$created_wellknown" == true ]]; then rmdir -- "$webroot/.well-known" 2>/dev/null || true; fi
+    ' EXIT
+    printf '%s' "$probe_val" > "$challenge_dir/$probe_name" && chmod 0644 "$challenge_dir/$probe_name" || return 0
+    if ! body=$(curl -q --noproxy '*' -sS --connect-timeout 2 --max-time 4 \
+            -H "Host: $domain" -w $'\n%{http_code}' "http://127.0.0.1/.well-known/acme-challenge/$probe_name" 2>/dev/null); then
+        return 0
+    fi
+    code=${body##*$'\n'}
+    body=${body%$'\n'*}
+    [[ "$code" == "200" && "$body" == "$probe_val" ]]
+)
+
+ensure_certbot_dns_cloudflare() {
+    if certbot plugins 2>/dev/null | grep -qi 'dns-cloudflare'; then return 0; fi
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-certbot-dns-cloudflare >/dev/null 2>&1 || true
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache certbot-dns-cloudflare >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+        "$(command -v dnf || command -v yum)" install -y -q python3-certbot-dns-cloudflare >/dev/null 2>&1 || true
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -S --needed --noconfirm certbot-dns-cloudflare >/dev/null 2>&1 || true
+    fi
+    certbot plugins 2>/dev/null | grep -qi 'dns-cloudflare'
+}
+
+issue_cloudflare_dns01_cert() (
+    set -eo pipefail
+    umask 077
+    local domain=$1 cf_token="" secret_dir="/etc/letsencrypt/.secrets" cred_file had_cred=false out rc=0
+    [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ && "$domain" != *..* ]] || { echo "无效域名：$domain" >&2; return 1; }
+    if ! ensure_certbot_dns_cloudflare; then
+        echo "当前系统缺少 certbot-dns-cloudflare 插件。请安装 python3-certbot-dns-cloudflare 后重试，或选用其他证书方式。" >&2
+        return 1
+    fi
+    echo "Cloudflare DNS-01 验证无需占用本机 80/443 端口，适合同机已有网站或反代环境。"
+    echo "请在 Cloudflare「个人资料 -> API 令牌」创建仅包含目标域名区域「区域 -> DNS -> 编辑 (Zone:DNS:Edit)」权限的令牌。"
+    if [[ -t 0 ]]; then
+        read -rsp "粘贴 Cloudflare API 令牌（输入隐藏，回车取消）：" cf_token || return 1
+        echo ""
+    else
+        read -r cf_token || true
+    fi
+    cf_token=$(printf '%s' "$cf_token" | tr -d '[:space:]')
+    [[ -n "$cf_token" ]] || { echo "已取消录入 Cloudflare API 令牌。" >&2; return 1; }
+    if [[ ! "$cf_token" =~ ^[A-Za-z0-9_-]{20,128}$ ]]; then
+        echo "令牌格式无效（仅支持 20–128 位字母、数字、下划线或短横线，请勿填入 Global API Key 或多余空格）。" >&2
+        return 1
+    fi
+    [[ ! -L "$secret_dir" ]] && mkdir -p -m 0700 -- "$secret_dir" || return 1
+    chown root:root "$secret_dir" 2>/dev/null || true
+    chmod 0700 "$secret_dir"
+    cred_file="$secret_dir/buds-hy2-cloudflare-${domain}.ini"
+    [[ ! -L "$cred_file" ]] || { echo "拒绝写入符号链接凭据文件：$cred_file" >&2; return 1; }
+    if [[ -f "$cred_file" ]]; then
+        cp -p -- "$cred_file" "${cred_file}.bak" || return 1
+        had_cred=true
+    fi
+    printf 'dns_cloudflare_api_token = %s\n' "$cf_token" > "$cred_file"
+    chown root:root "$cred_file" 2>/dev/null || true
+    chmod 0600 "$cred_file"
+    out=$(certbot certonly --dns-cloudflare \
+        --dns-cloudflare-credentials "$cred_file" \
+        --dns-cloudflare-propagation-seconds "${BUDS_CF_PROPAGATION_SECONDS:-20}" \
+        -d "$domain" \
+        --agree-tos \
+        --register-unsafely-without-email \
+        --keep-until-expiring \
+        --non-interactive 2>&1) || rc=$?
+    out=${out//"$cf_token"/[REDACTED]}
+    if (( rc != 0 )); then
+        if [[ "$had_cred" == true ]]; then
+            mv -f -- "${cred_file}.bak" "$cred_file" 2>/dev/null || true
+        elif ! grep -RFqs -- "$cred_file" /etc/letsencrypt/renewal 2>/dev/null; then
+            rm -f -- "$cred_file"
+            rmdir -- "$secret_dir" 2>/dev/null || true
+        fi
+        echo "Cloudflare DNS-01 证书签发未通过（原证书保持不变）：" >&2
+        printf '%s\n' "$out" | tail -n 12 >&2
+        return "$rc"
+    fi
+    rm -f -- "${cred_file}.bak"
 )
 
 upgrade_cert_hook() {
-    local hook=/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh domain
+    local force_custom=${1:-} hook=/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh domain kind backup
     [[ -f "$hook" && ! -L "$hook" ]] || { echo "没有可迁移的 HY2 续签钩子。"; return 0; }
-    local kind
-    if ! kind=$(cert_hook_kind "$hook"); then echo "此钩子经过定制，已保留，请按本机续签方式维护。" >&2; return 1; fi
-    if [[ "$kind" == current ]]; then echo "已安装热更新钩子。"; return 0; fi
-    domain=$(sed -n '3s/^DOMAIN=//p' "$hook")
-    write_cert_hook "$hook" "$domain" && echo "已更新 HY2 续签钩子，下次续签生效。"
+    if kind=$(cert_hook_kind "$hook"); then
+        if [[ "$kind" == current ]]; then echo "已安装热更新钩子。"; return 0; fi
+        domain=$(sed -n '3s/^DOMAIN=//p' "$hook")
+        write_cert_hook "$hook" "$domain" && echo "已更新 HY2 续签钩子，下次续签生效。"
+        return
+    fi
+    echo "检测到定制续签钩子：$hook"
+    echo "标准热更新钩子行为：仅匹配对应 RENEWED_LINEAGE，校验公钥与域名后原子替换 server.crt/server.key，不重启 HY2 或 Nginx。"
+    if [[ "$force_custom" != "--migrate-custom" ]]; then
+        echo "此钩子经过定制，默认保留（普通脚本更新绝不覆盖）。如需备份并切换为标准热更新钩子，请执行：buds hy2 renew-hook --migrate-custom" >&2
+        return 1
+    fi
+    domain=$(get_domain)
+    [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ && "$domain" != "your.domain.com" ]] ||
+        { echo "无法确定有效节点域名，已取消迁移。" >&2; return 1; }
+    backup="${CONFIG_DIR}/hysteria-sync.sh.bak.$(date +%Y%m%d%H%M%S)"
+    (umask 077; cp -p -- "$hook" "$backup") || return 1
+    write_cert_hook "$hook" "$domain" "$domain" force &&
+        echo "已备份原定制钩子至 $backup，并切换为标准热更新钩子。"
 }
 
 renew_test() {
@@ -660,10 +1003,10 @@ renew_test() {
         echo -e "\n  ${C_BAR}  ${C_GREEN}✔ 当前节点使用极速自签名 ECC 证书 (100 年超长有效)，无需执行续签。${C_RESET}\n"
     elif [[ -f "/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh" ]] && command -v certbot >/dev/null 2>&1; then
         echo -e "\n  ${C_BAR}  ${C_ORANGE_BOLD}模拟执行 Let's Encrypt 证书自动续签与挂钩同步...${C_RESET}\n"
-        local domain
+        local domain cert_name
         domain=$(get_domain) || return 1
-        [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ ]] || { echo "无法确定节点证书名称，请检查配置。" >&2; return 1; }
-        certbot renew --cert-name "$domain" --dry-run --run-deploy-hooks
+        cert_name=$(get_cert_lineage "$domain") || { echo "无法确定节点证书名称，请检查配置。" >&2; return 1; }
+        certbot renew --cert-name "$cert_name" --dry-run --run-deploy-hooks
     else
         echo -e "\n  ${C_BAR}  ${C_AMBER}未检测到 Let's Encrypt 自动续签配置。${C_RESET}\n"
     fi
@@ -1117,6 +1460,11 @@ PY
         return 1
     fi
     trap 'rc=$?; if ((rc)); then warp_dns_restore || echo "DNS 自动恢复失败，备份在 $WARP_DNS_STATE。" >&2; fi' EXIT
+    local node_dom had_node_dns=false
+    node_dom=$(get_domain 2>/dev/null || true)
+    if [[ -n "$node_dom" && "$node_dom" != "your.domain.com" && "$node_dom" != *.invalid ]]; then
+        if timeout 8 getent ahostsv4 "$node_dom" >/dev/null 2>&1; then had_node_dns=true; fi
+    fi
     local work
     work=$(mktemp -d /etc/.buds-resolv-link.XXXXXX) || return 1
     if ! install -m 0644 -- "$WARP_DNS_STATE/resolved.conf" "$work/resolved.conf" ||
@@ -1128,8 +1476,9 @@ PY
     rm -f -- "$work"/{resolv.conf,resolved.conf}; rmdir -- "$work"
     systemctl restart systemd-resolved &&
         warp_check_stub &&
-        timeout 15 getent ahostsv4 github.com >/dev/null ||
-        { echo "切换后 DNS 查询失败，正在恢复原配置。" >&2; return 1; }
+        timeout 15 getent ahostsv4 github.com >/dev/null &&
+        { [[ "$had_node_dns" != true ]] || timeout 15 getent ahostsv4 "$node_dom" >/dev/null; } ||
+        { echo "切换后普通域名或本机站点域名解析失败，正在恢复原配置。" >&2; return 1; }
     echo "系统已使用本机存根，原上游已保留：$upstream。可用 buds hy2 warp dns-restore 撤销。"
 )
 
@@ -1164,8 +1513,9 @@ googleplay.com play.googleapis.cn gvt1.com gvt2.com gvt3.com android.com android
 gmail.com googlemail.com drive.google docs.google goo.gl chrome.com chromecast.com
 youtube.com youtu.be yt.be googlevideo.com ytimg.com youtube-nocookie.com youtubei.googleapis.com
 youtubekids.com youtubeeducation.com withyoutube.com
-gemini.google gemini.app.google deepmind.google deepmind.com ai.google.dev ai.studio
-antigravity.google notebooklm.google generativeai.google
+gemini.google.com gemini.google gemini.app.google aistudio.google.com makersuite.google.com bard.google.com
+deepmind.google deepmind.com ai.google.dev ai.studio
+antigravity.google notebooklm.google notebooklm.google.com generativeai.google
 DOMAINS
 }
 
@@ -1220,7 +1570,10 @@ def gemini_resolver(cfg, selected, family_path):
         return
     if family not in ("ipv4", "ipv6"):
         raise ValueError("Gemini 出口地址族须为 auto、ipv4 或 ipv6。")
-    gemini = ("gemini.google.com", "gemini.google", "gemini.app.google", "geminiweb-pa.clients6.google.com")
+    gemini = (
+        "gemini.google.com", "gemini.google", "gemini.app.google", "geminiweb-pa.clients6.google.com",
+        "aistudio.google.com", "alkalimakersuite-pa.clients6.google.com", "notebooklm.google", "notebooklm.google.com",
+    )
     targets = [host for host in gemini if any(host == d or host.endswith("." + d) for d in selected)]
     if not targets:
         return
@@ -1366,9 +1719,47 @@ def fallback_port(action):
             peer["port"] = port
             atomic(path, json.dumps(runtime))
 
+PRESETS = {
+    "gemini-only": {
+        "gemini.google.com", "gemini.google", "gemini.app.google", "geminiweb-pa.clients6.google.com",
+        "aistudio.google.com", "alkalimakersuite-pa.clients6.google.com", "ai.google.dev", "ai.studio",
+        "makersuite.google.com", "bard.google.com", "notebooklm.google", "notebooklm.google.com",
+        "deepmind.google", "deepmind.com", "generativeai.google", "generativelanguage.googleapis.com",
+        "proactivebackend-pa.googleapis.com", "antigravity.google",
+    },
+    "openai": {"chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"},
+    "claude": {"claude.ai", "anthropic.com", "claude.com"},
+}
+
+def match_hosts(current, hosts):
+    if not hosts:
+        raise ValueError("用法：domains match 域名…")
+    selected = names(current)
+    for item in hosts:
+        target = domain(item)
+        hits = sorted((d for d in selected if target == d or target.endswith("." + d)), key=len, reverse=True)
+        if hits:
+            print(f"{target} → 走 WARP 分流（命中规则：{hits[0]}）")
+        else:
+            print(f"{target} → 走本机原有直连出口（未命中分流清单）")
+
 def edit(action, current, args):
     if action == "import" and len(args) == 1:
         return names(args[0])
+    if action == "preset" and len(args) == 1:
+        preset = args[0]
+        if preset == "gemini-only":
+            return set(PRESETS["gemini-only"])
+        selected = names(current)
+        if preset == "add-openai":
+            return selected | PRESETS["openai"]
+        if preset == "remove-openai":
+            return selected - PRESETS["openai"]
+        if preset == "add-claude":
+            return selected | PRESETS["claude"]
+        if preset == "remove-claude":
+            return selected - PRESETS["claude"]
+        raise ValueError("预设仅支持：gemini-only | add-openai | remove-openai | add-claude | remove-claude")
     selected = names(current)
     if action == "add" and args:
         selected.update(map(domain, args))
@@ -1385,7 +1776,7 @@ def edit(action, current, args):
         selected.remove(old)
         selected.add(new)
     elif action != "list" or args:
-        raise ValueError("用法：domains list | add 域名… | remove 域名… | replace 旧域名 新域名 | import 文件 | reset")
+        raise ValueError("用法：domains list | match 域名… | preset 预设名 | add 域名… | remove 域名… | replace 旧域名 新域名 | import 文件 | reset")
     return selected
 
 try:
@@ -1402,6 +1793,8 @@ try:
         fallback_port(action)
     elif action == "resolve-endpoints":
         resolve_endpoints(*args)
+    elif action == "match":
+        match_hosts(args[0], args[1:])
     else:
         for item in sorted(edit(action, args[0], args[1:])):
             print(item)
@@ -1468,13 +1861,13 @@ warp_edit_domains() (
     local action=${1:-list} work binary active=false had_previous=false
     local changed="$WARP_LIST" domains="$WARP_LIST" family="$WARP_GEMINI_FAMILY" label="域名清单" previous="原清单"
     if (( $# )); then shift; fi
-    if [[ "$action" == list ]]; then
+    if [[ "$action" == list || "$action" == match ]]; then
         set -o pipefail
-        warp_current_domains | python3 -I -c "$(warp_policy_tool)" list - "$@"
+        warp_current_domains | python3 -I -c "$(warp_policy_tool)" "$action" - "$@"
         return
     fi
     case "$action" in
-        add|remove|replace|import|reset) ;;
+        add|remove|replace|import|reset|preset) ;;
         gemini-family)
             if [[ $# == 0 ]]; then
                 printf 'Gemini 出口地址族：%s\n' "$(cat "$family" 2>/dev/null || printf auto)"
@@ -1485,7 +1878,7 @@ warp_edit_domains() (
             label="Gemini 出口地址族"
             previous="原设置"
             ;;
-        *) echo "用法：domains {list|add|remove|replace|import|reset}" >&2; return 2 ;;
+        *) echo "用法：domains {list|match|preset|add|remove|replace|import|reset}" >&2; return 2 ;;
     esac
     umask 077
     mkdir -p -- "$(dirname "$WARP_LIST")" || return 1
@@ -1496,13 +1889,19 @@ warp_edit_domains() (
         printf '%s\n' "$1" > "$work/next" || return 1
         domains="$work/current"
         family="$work/next"
-    elif [[ "$action" == reset && $# == 0 ]]; then
+    elif { [[ "$action" == reset && $# == 0 ]] || [[ "$action" == preset && $# == 1 && "$1" == google-full ]]; }; then
         warp_domains > "$work/defaults" || return 1
         python3 -I - list "$work/defaults" < <(warp_policy_tool) > "$work/next" || return 1
         domains="$work/next"
     else
         python3 -I -c "$(warp_policy_tool)" "$action" "$work/current" "$@" > "$work/next" || return 1
         domains="$work/next"
+    fi
+    local self_dom
+    self_dom=$(get_domain 2>/dev/null | tr 'A-Z' 'a-z' || true)
+    if [[ "$action" != gemini-family && -n "$self_dom" && "$self_dom" != "your.domain.com" && "$self_dom" != *.invalid ]] &&
+        awk -v host="$self_dom" '{for (i=1; i<=NF; i++) {s="." $i; if (host==$i || (length(host)>length(s) && substr(host,length(host)-length(s)+1)==s)) found=1}} END {exit !found}' "$domains"; then
+        echo "提示：分流清单覆盖了本机节点/站点域名 $self_dom，本机按域名访问自身时也会经由 WARP。" >&2
     fi
     if [[ -d "$WARP_DIR" ]]; then
         [[ ! -L "$WARP_DIR" && -f "$WARP_DIR/.buds-managed" &&
@@ -2034,7 +2433,7 @@ PY
 }
 
 warp_target_check() {
-    local host family code result=0 records ip endpoint
+    local host family code rc result=0 records ip endpoint
     for host in www.google.com www.youtube.com; do
         warp_domain_selected "$host" || continue
         records=$(python3 -I - "$host" <<'PY'
@@ -2053,15 +2452,26 @@ PY
         while read -r family ip; do
             endpoint=$ip
             [[ "$family" == 6 ]] && endpoint="[$ip]"
-            local attempt
+            local attempt first_note=""
             for attempt in 1 2; do
-                if code=$(curl -q --noproxy '*' "-$family" --resolve "$host:443:$endpoint" \
-                        -sS --max-time 12 -o /dev/null -w '%{http_code} %{time_total}' "https://$host/generate_204") && [[ "${code%% *}" == 204 ]]; then
-                    echo "$host IPv$family HTTPS 204（第 $attempt 次，耗时 ${code#* } 秒）"
+                rc=0
+                code=$(curl -q --noproxy '*' "-$family" --resolve "$host:443:$endpoint" \
+                        -sS --max-time 12 -o /dev/null -w '%{http_code} %{time_total}' "https://$host/generate_204") || rc=$?
+                if (( rc == 0 )) && [[ "${code%% *}" == 204 ]]; then
+                    if [[ "$attempt" == 1 ]]; then
+                        echo "$host IPv$family HTTPS 204（首次成功，耗时 ${code#* } 秒）"
+                    else
+                        echo "$host IPv$family HTTPS 204（${first_note:-首次失败}后第 2 次重试成功，耗时 ${code#* } 秒）"
+                    fi
                     break
                 fi
-                echo "$host IPv$family 业务探测失败（第 $attempt 次，HTTP 和耗时：${code:-000}）。" >&2
-                if [[ "$attempt" == 2 ]]; then result=1; fi
+                [[ "$rc" != 28 ]] || first_note="首次超时"
+                if [[ "$attempt" == 1 ]]; then
+                    echo "$host IPv$family 业务探测失败（第 1 次${first_note:+超时}，HTTP 和耗时：${code:-000}），准备复测…" >&2
+                else
+                    echo "$host IPv$family 业务探测失败（连续 2 次失败，HTTP 和耗时：${code:-000}），请核对该地址族的分流出口。" >&2
+                    result=1
+                fi
             done
         done <<< "$records"
     done
@@ -2115,24 +2525,37 @@ warp_tunnel_probe() {
 warp_gemini_check() {
     warp_domain_selected gemini.google.com || return 0
     python3 -I - "$WARP_GEMINI_FAMILY" <<'PY'
+import ipaddress
 import re
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 path = Path(sys.argv[1])
 selected = path.read_text().strip() if path.is_file() else "auto"
-import socket
-import time
+nets = [ipaddress.ip_network(c) for c in ("198.18.248.0/21", "fd42:6275:6473:1::/96")]
 try:
-    available = {row[0] for row in socket.getaddrinfo("gemini.google.com", 443, type=socket.SOCK_STREAM)}
+    rows = socket.getaddrinfo("gemini.google.com", 443, type=socket.SOCK_STREAM)
 except OSError as exc:
     sys.exit(f"Gemini 系统解析失败：{exc}")
+available = {row[0] for row in rows}
+resolved_ips = sorted({row[4][0] for row in rows})
+bypassed = [ip for ip in resolved_ips if not any(ipaddress.ip_address(ip) in n for n in nets)]
 failed = False
+if bypassed:
+    print(f"Gemini 系统解析绕过 WARP（返回真实地址 {', '.join(bypassed)}），请检查 127.0.0.53 存根与域名清单。", file=sys.stderr)
+    failed = True
 for family in ("4", "6"):
-    if (selected in ("ipv4", "ipv6") and selected != "ipv" + family) or (socket.AF_INET if family == "4" else socket.AF_INET6) not in available:
-        print(f"Gemini IPv{family} 入口：当前地址族设置未发布此类虚拟地址。")
+    af = socket.AF_INET if family == "4" else socket.AF_INET6
+    if selected in ("ipv4", "ipv6") and selected != "ipv" + family:
+        print(f"Gemini IPv{family} 入口：策略已固定为 {selected.upper()}，未启用该地址族。")
         continue
+    if af not in available:
+        print(f"Gemini IPv{family} 入口：当前系统或隧道未发布 IPv{family} 虚拟地址。")
+        continue
+    first_timeout = False
     for attempt in (1, 2):
         start = time.monotonic()
         result = subprocess.run(["curl", "-q", "-" + family, "--noproxy", "*", "-sS",
@@ -2141,17 +2564,25 @@ for family in ("4", "6"):
                                  "https://gemini.google.com/app"],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         page, _, status = result.stdout.rpartition(b"\n")
-        state = "超时" if result.returncode == 28 else f"curl={result.returncode}"
-        print(f"Gemini IPv{family} 第{attempt}次：HTTP {status.decode(errors='replace')}，{state}，{time.monotonic()-start:.1f} 秒")
+        elapsed = time.monotonic() - start
+        http_str = status.decode(errors="replace") or "000"
         if not result.returncode and status[:1] in (b"2", b"3"):
+            note = "首次超时后重试成功" if attempt == 2 and first_timeout else (f"第{attempt}次成功")
+            region = sorted(set(re.findall(rb'\[1,null,null,\d+,\d+,"([A-Z]{3})"', page)))
+            code = ", ".join(tag.decode("ascii") for tag in region) or "未知"
+            hint = "（如遇地区受限可在 B → 4 固定另一地址族）" if any(c in ("CHN", "HKG", "MAC", "RUS") for c in region) or code in ("CHN", "HKG") else ""
+            print(f"Gemini IPv{family} 入口：HTTP {http_str}（{note}，{elapsed:.1f} 秒）· 未登录页面地区标记 {code}{hint}")
             break
+        if result.returncode == 28:
+            first_timeout = True
+            state = "超时"
+        else:
+            state = f"curl={result.returncode}"
+        print(f"Gemini IPv{family} 第{attempt}次失败：HTTP {http_str}，{state}，{elapsed:.1f} 秒")
     else:
+        print(f"Gemini IPv{family} 入口：连续 2 次请求失败。")
         failed = True
-        continue
-    region = sorted(set(re.findall(rb'\[1,null,null,\d+,\d+,"([A-Z]{3})"', page)))
-    code = ", ".join(tag.decode("ascii") for tag in region) or "未知"
-    print(f"Gemini IPv{family} 入口：HTTP {status.decode('ascii')} · 页面地区标记 {code}")
-print("以上是未登录页面的检测结果。登录后的实际服务可用性请在 Gemini 中确认。")
+print("说明：以上为未登录页面检测结果；账号登录态与地区权益请在真实会话中确认。")
 sys.exit(int(failed))
 PY
 }
@@ -2244,7 +2675,7 @@ warp_manage() (
                 grep -Fq '"198.18.240.3/32"' "$WARP_DIR/config.json" ||
                     { echo "重载后仍缺少探针，请核对托管配置。" >&2; return 1; }
             fi
-            local failed=0
+            local failed=0 st_tunnel="通过" st_routes="通过" st_trace="通过" st_target="通过" st_gemini="跳过"
             if ! warp_tunnel_probe; then
                 if [[ "$action" == repair ]]; then
                     sleep 2
@@ -2254,15 +2685,22 @@ warp_manage() (
                         systemctl restart "$WARP_UNIT" && warp_tunnel_probe || return 1
                     fi
                 else
-                    failed=1
+                    failed=1; st_tunnel="失败"
                 fi
             fi
-            warp_verify routes-only || failed=1
-            warp_trace || failed=1
-            warp_target_check || failed=1
+            warp_verify routes-only || { failed=1; st_routes="失败"; }
+            warp_trace || { failed=1; st_trace="失败"; }
+            warp_target_check || { failed=1; st_target="失败"; }
             if [[ -s "$WARP_DIR/domains" ]]; then
-                warp_gemini_check || failed=1
-                if (( failed == 0 )); then echo "分流规则和抽查的出口连通。"; fi
+                st_gemini="通过"
+                warp_gemini_check || { failed=1; st_gemini="失败"; }
+                printf '诊断汇总 → WARP隧道:%s · 系统选路:%s · 原生对照:%s · Google/YouTube:%s · Gemini:%s\n' \
+                    "$st_tunnel" "$st_routes" "$st_trace" "$st_target" "$st_gemini"
+                if (( failed == 0 )); then
+                    echo "分流规则和抽查的出口连通（如需验证真实 HY2 节点握手与分流，可运行 buds hy2 verify）。"
+                else
+                    echo "部分环节异常（见上方分段结果），未重启运行中服务。" >&2
+                fi
             else
                 echo "域名清单为空，当前流量使用原有出口。"
             fi
@@ -2479,9 +2917,24 @@ def port_conflicts(name):
             own_span = ports(node["ports"])
 
     own_pid = run("systemctl", "show", unit_name(name), "-p", "MainPID", "--value", check=False).stdout.strip()
+    owner_map = {}
+    for line in run("ss", "-H", "-uanp", check=False).stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[3].rsplit(":", 1)[-1].isdigit():
+            p = int(fields[3].rsplit(":", 1)[-1])
+            procs = sorted(set(re.findall(r'\("([^"]+)"', line)))
+            if procs:
+                owner_map[p] = "/".join(procs)
     for port, pids in listeners():
         if not own_pid or own_pid == "0" or pids != {own_pid}:
-            reserves.append(((port, port), f"已监听 UDP {port}"))
+            proc = owner_map.get(port, "")
+            if port == 443 and proc and proc != "hysteria":
+                desc = f"已监听 UDP 443（{proc}，可能启用了 HTTP/3）"
+            elif proc:
+                desc = f"已监听 UDP {port}（{proc}）"
+            else:
+                desc = f"已监听 UDP {port}"
+            reserves.append(((port, port), desc))
     for span, table in udp_redirects():
         if (own_span and re.fullmatch(r"hysteria_[a-f0-9]{8}|HYSTERIA-PR-[a-f0-9]{8}", table) and
                 own_span[0] < span[0] <= span[1] <= own_span[1]):
@@ -3775,6 +4228,14 @@ uninstall() (
         if [[ -d "$CONFIG_DIR" ]] && ! rmdir -- "$CONFIG_DIR"; then echo "已保留 $CONFIG_DIR 中的其他文件。"; fi
         local hook=/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh
         if cert_hook_kind "$hook" >/dev/null; then rm -f -- "$hook" || return 1; fi
+        local cf_secret
+        for cf_secret in /etc/letsencrypt/.secrets/buds-hy2-cloudflare-*.ini; do
+            [[ -f "$cf_secret" && ! -L "$cf_secret" ]] || continue
+            if ! grep -RFqs -- "$cf_secret" /etc/letsencrypt/renewal 2>/dev/null; then
+                rm -f -- "$cf_secret" || true
+            fi
+        done
+        rmdir /etc/letsencrypt/.secrets 2>/dev/null || true
         local tuning=/etc/sysctl.d/99-hysteria-performance.conf sum
         if [[ -f "$tuning" && ! -L "$tuning" ]]; then
             sum=$(openssl dgst -sha256 "$tuning") || return 1
@@ -3837,6 +4298,258 @@ update_script() (
 
 check_remote_version() { update_script menu; }
 
+rollback_script() (
+    local prev="${BUDS_CLI}.previous" target_dir work prev_ver cur_ver
+    target_dir=$(dirname "$BUDS_CLI") || return 1
+    if command -v flock >/dev/null 2>&1; then
+        exec 8>/run/buds-hy2-update.lock && flock -x 8 || return 1
+    fi
+    [[ -f "$BUDS_CLI" && ! -L "$BUDS_CLI" ]] || { echo "找不到当前管理脚本：$BUDS_CLI" >&2; return 1; }
+    [[ -f "$prev" && ! -L "$prev" && -s "$prev" ]] || { echo "没有可回退的上一版管理脚本备份 ($prev)。" >&2; return 1; }
+    bash -n "$prev" || { echo "备份脚本语法检查未通过，已拒绝回退。" >&2; return 1; }
+    prev_ver=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$prev" | head -1)
+    cur_ver=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$BUDS_CLI" | head -1)
+    [[ -n "$prev_ver" ]] || prev_ver="previous"
+    # 先暂停自动更新，防止下一整点再次拉取故障的 main 分支覆盖回退结果。
+    if ! auto_update disable; then
+        echo "自动更新定时任务未能暂停，为避免下一小时被再次覆盖，已中止回退，请检查定时器配置。" >&2
+        return 1
+    fi
+    work=$(mktemp -d "$target_dir/.buds_rollback.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    cp -p -- "$prev" "$work/restored" && chmod 755 "$work/restored" &&
+        cp -p -- "$BUDS_CLI" "$work/failed" &&
+        mv -fT -- "$work/restored" "$BUDS_CLI" &&
+        mv -fT -- "$work/failed" "${BUDS_CLI}.rolled-back" || return 1
+    ensure_hy2_alias || true
+    echo "已将管理脚本从 v${cur_ver:-unknown} 回退至 v${prev_ver}（运行中的 HY2 与 WARP 服务未重启、连接不断开）。"
+    echo "已同时暂停每小时自动更新。待仓库修复并通过测试后，可执行 buds hy2 update && buds hy2 auto-update enable 恢复跟随 main。"
+)
+
+verify_single_node() (
+    local name=$1 node_dir="$CONFIG_DIR" cfg_file="$CONFIG_FILE" cli_file="$CLIENT_CONFIG_FILE"
+    local is_up=false domain listen public_ports base_port password obfs_pwd pin="" ca_line="" failed=0
+    if [[ "$name" != "main" ]]; then
+        [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]] || { echo "无效节点名称：$name" >&2; return 1; }
+        node_dir="$CONFIG_DIR/nodes/$name"
+        cfg_file="$node_dir/config.yaml"
+        cli_file="$node_dir/client.yaml"
+    fi
+    [[ -f "$cfg_file" ]] || { echo "[$name] 未找到节点配置 $cfg_file" >&2; return 1; }
+
+    local CONFIG_DIR="$node_dir" CONFIG_FILE="$cfg_file" CLIENT_CONFIG_FILE="$cli_file"
+    domain=$(get_domain)
+    listen=$(get_listen)
+    public_ports=$(get_public_ports)
+    base_port=$(printf '%s' "$listen" | grep -o '^[0-9]\+' || echo "443")
+    password=$(get_password)
+    obfs_pwd=$(get_obfs_pwd)
+
+    echo -e "\n  ${C_BAR}  ${C_WHITE}节点端到端验收 · [${name}] (${domain} · 本地 UDP ${listen} / 公网 UDP ${public_ports})${C_RESET}"
+
+    if [[ "$name" == "main" ]]; then
+        if has_systemd; then systemctl is-active --quiet hysteria-server 2>/dev/null && is_up=true
+        elif has_openrc; then rc-service hysteria-server status 2>/dev/null | grep -q "started" && is_up=true
+        else pgrep -fx "$PROCESS_PATTERN" >/dev/null 2>&1 && is_up=true; fi
+    else
+        has_systemd && systemctl is-active --quiet "buds-hy2-node-${name}.service" 2>/dev/null && is_up=true
+    fi
+    if [[ "$is_up" == true ]]; then
+        echo "  [1/4] 服务进程：运行中（零中断只读验收）"
+    else
+        echo "  [1/4] 服务进程：未运行，无法建立客户端握手" >&2
+        return 1
+    fi
+
+    local resolved_ip=""
+    if [[ -n "$domain" && "$domain" != "your.domain.com" && "$domain" != *.invalid ]]; then
+        resolved_ip=$(resolve_domain_ipv4 "$domain" || true)
+        if [[ -z "$resolved_ip" ]]; then
+            echo "  [2/4] 入口解析：$domain 暂未查到 IPv4 A 记录" >&2
+            failed=1
+        elif is_cloudflare_proxy_ip "$resolved_ip"; then
+            echo "  [2/4] 入口解析：$domain -> $resolved_ip（检测到 Cloudflare 橙云代理，外部 UDP 连接将被丢弃，请改为仅 DNS）" >&2
+            failed=1
+        else
+            echo "  [2/4] 入口解析：$domain -> $resolved_ip"
+        fi
+    else
+        echo "  [2/4] 入口解析：$domain（本地/测试域名，跳过公网 DNS 核对）"
+    fi
+
+    if [[ -f "$node_dir/server.crt" && -f "$node_dir/server.key" ]]; then
+        local cert_pub key_pub
+        cert_pub=$(openssl x509 -in "$node_dir/server.crt" -noout -pubkey 2>/dev/null || true)
+        key_pub=$(openssl pkey -in "$node_dir/server.key" -passin pass: -pubout 2>/dev/null || true)
+        if [[ -z "$cert_pub" || "$cert_pub" != "$key_pub" ]] || ! openssl x509 -in "$node_dir/server.crt" -noout -checkend 0 >/dev/null 2>&1; then
+            echo "  [2/4] 节点证书：证书过期或与私钥不匹配" >&2
+            failed=1
+        elif is_cert_self_signed; then
+            pin=$(get_cert_pin) || { echo "  [2/4] 节点证书：无法计算自签名证书指纹" >&2; return 1; }
+            echo "  [2/4] 节点证书：自签名 ECC（SHA-256 指纹校验就绪）"
+        else
+            echo "  [2/4] 节点证书：CA 签发证书（密钥匹配且在有效期内）"
+        fi
+    else
+        echo "  [2/4] 节点证书：缺少证书或私钥文件" >&2
+        return 1
+    fi
+
+    local has_local_https=false web_code=""
+    if command -v ss >/dev/null 2>&1 && ss -H -lntp 2>/dev/null | awk '$4 ~ /:443$/ {found=1} END {exit !found}'; then
+        has_local_https=true
+        web_code=$(curl -q --noproxy '*' --resolve "${domain}:443:127.0.0.1" -ksS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "https://${domain}/" 2>/dev/null || true)
+        if [[ "$web_code" =~ ^[234][0-9][0-9]$ ]]; then
+            echo "  [3/4] 同机网站：本机 TCP 443 直连响应正常（HTTP $web_code）"
+        else
+            echo "  [3/4] 同机网站：检测到 TCP 443 监听，Host:${domain} 返回 HTTP ${web_code:-000}"
+        fi
+    else
+        echo "  [3/4] 同机网站：本机未检测到独立 TCP 443 网站监听（无需回访比对）"
+    fi
+
+    local core_bin="${BUDS_HY2_CORE_BIN:-/usr/local/bin/hysteria}"
+    if [[ ! -x "$core_bin" ]]; then
+        echo "  [4/4] 节点传输：未找到可执行内核 $core_bin，跳过真实客户端握手。" >&2
+        return 1
+    fi
+
+    local work socks_port client_pid="" tls_block
+    work=$(mktemp -d) || return 1
+    trap '
+        if [[ -n "${client_pid:-}" ]]; then kill "$client_pid" 2>/dev/null || true; wait "$client_pid" 2>/dev/null || true; fi
+        rm -rf -- "$work"
+    ' EXIT
+    if command -v python3 >/dev/null 2>&1; then
+        socks_port=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()') || socks_port=$((31080 + RANDOM % 10000))
+    else
+        socks_port=$((31080 + RANDOM % 10000))
+    fi
+    if [[ -n "$pin" ]]; then
+        tls_block=$'  insecure: true\n  pinSHA256: "'"$pin"$'"'
+    else
+        tls_block='  insecure: false'
+        if [[ -n "${BUDS_VERIFY_CA:-}" && -f "${BUDS_VERIFY_CA}" ]]; then
+            tls_block+=$'\n  ca: "'"${BUDS_VERIFY_CA}"$'"'
+        fi
+    fi
+    {
+        printf 'server: 127.0.0.1:%s\n' "$base_port"
+        printf 'auth: "%s"\n' "$(json_escape "$password")"
+        printf 'tls:\n  sni: %s\n%s\n' "$domain" "$tls_block"
+        if [[ -n "$obfs_pwd" ]]; then
+            printf 'obfs:\n  type: salamander\n  salamander:\n    password: "%s"\n' "$(json_escape "$obfs_pwd")"
+        fi
+        printf 'socks5:\n  listen: 127.0.0.1:%s\n' "$socks_port"
+    } > "$work/client.yaml"
+    chmod 600 "$work/client.yaml"
+
+    "$core_bin" client -c "$work/client.yaml" > "$work/client.log" 2>&1 &
+    client_pid=$!
+
+    local ready=false i
+    for i in {1..20}; do
+        if ! kill -0 "$client_pid" 2>/dev/null; then break; fi
+        if command -v ss >/dev/null 2>&1 && ss -H -lnt 2>/dev/null | grep -q "127.0.0.1:${socks_port}\\b"; then
+            ready=true; break
+        fi
+        sleep 0.2
+    done
+    [[ "$ready" == true ]] || sleep 1
+
+    local direct_url="${BUDS_VERIFY_DIRECT_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+    local split_url="${BUDS_VERIFY_SPLIT_URL:-https://www.google.com/generate_204}"
+    local trace_out trace_warp trace_loc split_out warp_active=false
+
+    if has_systemd && systemctl is-active --quiet "$WARP_UNIT" 2>/dev/null && [[ -s "$WARP_DIR/domains" ]]; then
+        warp_active=true
+    fi
+
+    if trace_out=$(curl -q --noproxy '' --proxy "socks5h://127.0.0.1:${socks_port}" -fsS --connect-timeout 5 --max-time 12 "$direct_url" 2>/dev/null); then
+        if grep -q '^warp=' <<< "$trace_out"; then
+            trace_warp=$(sed -n 's/^warp=//p' <<< "$trace_out" | tr -d '\r')
+            trace_loc=$(sed -n 's/^loc=//p' <<< "$trace_out" | tr -d '\r')
+            echo "  [4/4] 真实握手与对照站：成功（经节点访问普通域名 → warp=${trace_warp}${trace_loc:+ loc=${trace_loc}}）"
+        else
+            echo "  [4/4] 真实握手与对照站：成功（返回内容：$(printf '%s' "$trace_out" | head -n 1)）"
+        fi
+    else
+        echo "  [4/4] 真实握手与对照站：失败（请核对节点监听、认证/混淆或上游网络）" >&2
+        tail -n 5 "$work/client.log" 2>/dev/null >&2 || true
+        return 1
+    fi
+
+    if split_out=$(curl -q --noproxy '' --proxy "socks5h://127.0.0.1:${socks_port}" -sS --connect-timeout 5 --max-time 12 -o "$work/split.body" -w '%{http_code} %{time_total}' "$split_url" 2>/dev/null) &&
+        [[ "${split_out%% *}" =~ ^(200|204|301|302)$ ]]; then
+        local split_body_hint=""
+        if [[ -s "$work/split.body" ]] && grep -q '^source=' "$work/split.body" 2>/dev/null; then
+            split_body_hint=" · $(head -n 1 "$work/split.body")"
+        elif [[ "$warp_active" == true ]]; then
+            split_body_hint=" · 服务端 WARP 域名分流已启用"
+        else
+            split_body_hint=" · WARP 未启用，走原生出口"
+        fi
+        echo "  [4/4] 经节点按域名访问目标：HTTP ${split_out%% *}（耗时 ${split_out#* } 秒${split_body_hint}）"
+    else
+        echo "  [4/4] 经节点按域名访问目标：失败（HTTP 和耗时：${split_out:-000}，请用 buds hy2 warp check 定位分流跳点）" >&2
+        failed=1
+    fi
+
+    if [[ -n "${BUDS_VERIFY_IP_URL:-}" ]]; then
+        local ip_out
+        if ip_out=$(curl -q --noproxy '' --proxy "socks5://127.0.0.1:${socks_port}" -fsS --connect-timeout 5 --max-time 10 "$BUDS_VERIFY_IP_URL" 2>/dev/null); then
+            echo "  [4/4] 客户端预解析真实 IP 边界：$(printf '%s' "$ip_out" | head -n 1)（仅按域名提交才会命中服务端域名分流）"
+        else
+            echo "  [4/4] 客户端预解析真实 IP 边界探测失败" >&2
+            failed=1
+        fi
+    fi
+
+    if [[ "$has_local_https" == true && -n "$domain" && "$domain" != "your.domain.com" && "$domain" != *.invalid ]]; then
+        local proxy_web_code
+        proxy_web_code=$(curl -q --noproxy '' --proxy "socks5h://127.0.0.1:${socks_port}" -ksS --connect-timeout 3 --max-time 6 -o /dev/null -w '%{http_code}' "https://${domain}/" 2>/dev/null || true)
+        if [[ "$proxy_web_code" =~ ^[234][0-9][0-9]$ ]]; then
+            echo "  [4/4] 开代理访问同机网站：可达（HTTP $proxy_web_code）"
+        else
+            echo "  [4/4] 开代理访问同机网站：未连通（外部直连 HTTP ${web_code:-正常}；若主机启用了 HY2 出站私网/回环隔离，请在客户端将自有网站设为直连，切勿放宽服务端出站隔离）"
+        fi
+    fi
+    return "$failed"
+)
+
+verify_nodes() {
+    local target=${1:-all} item rc=0 count=0
+    if [[ "$target" != "all" ]]; then
+        verify_single_node "$target"
+        return $?
+    fi
+    if [[ -f "$CONFIG_FILE" ]]; then
+        count=$((count + 1))
+        verify_single_node main || rc=1
+    fi
+    if [[ -d "$CONFIG_DIR/nodes" && ! -L "$CONFIG_DIR/nodes" ]]; then
+        local dir
+        for dir in "$CONFIG_DIR/nodes"/*; do
+            [[ -d "$dir" && ! -L "$dir" && -f "$dir/config.yaml" ]] || continue
+            item=$(basename "$dir")
+            [[ "$item" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]] || continue
+            count=$((count + 1))
+            verify_single_node "$item" || rc=1
+        done
+    fi
+    if (( count == 0 )); then
+        echo "尚未配置可验收的 Hysteria 2 节点。" >&2
+        return 1
+    fi
+    echo ""
+    if (( rc == 0 )); then
+        echo -e "  ${C_GREEN}✔ 全部 ${count} 个节点的只读端到端验收通过（运行中代理零中断）。${C_RESET}"
+    else
+        echo -e "  ${C_AMBER}⚠ 部分验收项存在异常（见上方分段定位），运行中服务未受影响。${C_RESET}" >&2
+    fi
+    return "$rc"
+}
+
 auto_update() (
     local action=${1:-status} dir=/etc/systemd/system name=buds-hy2-update
     local cron=/etc/cron.hourly/buds-hy2-update unit target content
@@ -3895,13 +4608,15 @@ auto_update() (
 )
 
 warp_domains_menu() {
-    local choice old new file confirm
+    local choice old new file confirm preset_choice
     local -a items
     while true; do
         panel_clear
         printf '\nWARP 域名清单\n'
         echo '清单中的域名及其子域名经 WARP。对所有节点生效；运行中改清单会短暂重载分流。'
-        printf '%s\n' '1. 查看清单　2. 添加　3. 删除　4. 替换域名' '5. 从文件替换整份清单　6. 恢复 Google 默认清单　0. 返回'
+        printf '%s\n' '1. 查看清单　2. 添加　3. 删除　4. 替换域名' \
+            '5. 从文件替换整份清单　6. 恢复 Google 默认清单' \
+            '7. 查询域名是否命中分流　8. 常用分组快捷预设（仅 Gemini / AI）　0. 返回'
         read -rp "请选择： " choice || return
         case "$choice" in
             1) warp_manage domains list || true ;;
@@ -3926,8 +4641,28 @@ warp_domains_menu() {
             6)
                 read -rp "用 Google 默认域名替换当前全部条目？[y/N] " confirm || return
                 if [[ "$confirm" =~ ^[Yy]$ ]]; then warp_manage domains reset || true; fi ;;
+            7)
+                read -ra items -p "输入要查询的域名（如 gemini.google.com github.com，回车取消）： " || return
+                if (( ${#items[@]} == 0 )); then continue; fi
+                warp_manage domains match "${items[@]}" || true ;;
+            8)
+                echo '1. 仅解锁 Gemini / AI Studio（保留搜索与 YouTube 走本机原生出口）'
+                echo '2. 追加 OpenAI / ChatGPT 相关域名    3. 移除 OpenAI / ChatGPT 相关域名'
+                echo '4. 追加 Claude / Anthropic 相关域名  5. 移除 Claude / Anthropic 相关域名'
+                read -rp '选择预设编号（回车取消）： ' preset_choice || return
+                case "$preset_choice" in
+                    1)
+                        read -rp '将清单切换为仅 Gemini / AI Studio 分流？[y/N] ' confirm || return
+                        [[ "${confirm,,}" == y ]] && { warp_manage domains preset gemini-only || true; } ;;
+                    2) warp_manage domains preset add-openai || true ;;
+                    3) warp_manage domains preset remove-openai || true ;;
+                    4) warp_manage domains preset add-claude || true ;;
+                    5) warp_manage domains preset remove-claude || true ;;
+                    '') continue ;;
+                    *) echo '请输入 1 至 5。' ;;
+                esac ;;
             0|"") return 0 ;;
-            *) echo "请输入 0 至 6。" ;;
+            *) echo "请输入 0 至 8。" ;;
         esac
         panel_pause '域名管理' || return 0
     done
@@ -4079,13 +4814,23 @@ show_menu() {
         nodes_options "$width"
         panel_section "$C_CYAN" 'B WARP 分流管理'
         warp_options "$width"
-        printf '  %bU. 更新脚本    0. 退出%b\n' "$C_GRAY_LIGHT" "$C_RESET"
+        if (( width < 56 )); then
+            printf '  %bU. 更新脚本    V. 端到端验收\n  R. 回退脚本    0. 退出%b\n' "$C_GRAY_LIGHT" "$C_RESET"
+        else
+            printf '  %bU. 更新脚本    V. 端到端验收    R. 回退脚本    0. 退出%b\n' "$C_GRAY_LIGHT" "$C_RESET"
+        fi
         read -rp '先选区域 [A/B] › ' choice || return 0
         case "${choice^^}" in
             A) nodes_menu; continue ;;
             B) warp_menu; continue ;;
             U)
                 if update_script && [[ -x "$BUDS_CLI" ]]; then
+                    panel_pause '首页' || return 0
+                    exec "$BUDS_CLI" hy2
+                fi ;;
+            V) verify_nodes || true ;;
+            R)
+                if rollback_script && [[ -x "$BUDS_CLI" ]]; then
                     panel_pause '首页' || return 0
                     exec "$BUDS_CLI" hy2
                 fi ;;
@@ -4112,14 +4857,18 @@ case "$1" in
             *) exit 2 ;;
         esac ;;
     status) status ;;
+    verify) verify_nodes "${2:-all}" ;;
     log) log ;;
     restart|stop|start|link|client) nodes_manage "$1" main ;;
     warp) shift; warp_manage "$@" ;;
     nodes|node) shift; nodes_manage "$@" ;;
-    renew-hook) upgrade_cert_hook ;;
+    renew-hook) upgrade_cert_hook "${2:-}" ;;
     renew-test) renew_test ;;
     uninstall) uninstall ;;
-    update) update_script ;;
+    update)
+        if [[ "${2:-}" == "rollback" ]]; then rollback_script
+        else update_script; fi ;;
+    rollback) rollback_script ;;
     check-update) update_script check ;;
     auto-update) auto_update "$2" ;;
     version|-v|--version)

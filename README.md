@@ -25,13 +25,14 @@
 若已从可信渠道取得完整源码包，可在解包目录中以 root 身份运行 `bash install.sh`。
 
 脚本将智能引导完成：
-1. **环境与网络检测**：自动识别容器虚拟化（LXD/LXC/Docker）与 NAT 内网环境；
-2. **域名解析校验**：多源比对本机公网 IP 与域名解析记录；
-3. **灵活端口配置**：支持随机高位单端口、指定单端口或端口跳跃范围（如 `20000-40000`）；NAT/容器环境可另填公网UDP端口，默认与本机监听端口相同；
-4. **智能双模证书**：
-   - **Let's Encrypt 权威证书**：适合独立公网 IP 机器，优先使用 Nginx 插件或网站目录验证；失败时自动回退自签名，不停止现有网站；
-   - **ECC自签名证书**：不依赖80端口，自动导出SHA-256证书指纹，适用于支持指纹验证的客户端；
-5. **内核与服务管理**：从官方来源确定版本并校验SHA-256后安装内核；systemd/OpenRC提供进程守护，精简容器提供启动、停止和状态检查。
+1. **环境、网络与共存预检**：自动识别容器虚拟化（LXD/LXC/Docker）、NAT 内网环境与同机 TCP/UDP 80/443 网站监听（识别 HTTP/3 UDP 443 占用，确保现有 Nginx/Caddy/Apache/容器网站零停机、零修改）；
+2. **域名解析与橙云校验**：多源比对本机公网 IP 与域名解析记录，自动识别 Cloudflare 普通小橙云代理（Proxied）并提示改为仅 DNS 灰云以承载 HY2 UDP 入口；
+3. **灵活端口配置**：支持随机高位单端口、指定单端口或端口跳跃范围（如 `20000-40000`）；NAT/容器环境可另填公网 UDP 端口，分别展示本机监听与公网映射；
+4. **三模零冲突证书向导**：
+   - **Let's Encrypt 权威证书（优先复用）**：优先发现并安全复用本机已有覆盖该域名的有效证书（不改网站私钥目录权限、不重占 80 端口），或按站点 `server_name` 精确匹配 Nginx Webroot / 空闲 80 端口验证；
+   - **ECC 自签名证书**：免 80 端口，自动导出 SHA-256 证书指纹，适用于支持指纹验证的客户端；交互模式下若权威证书验证未通过会明确询问，避免静默改变客户端信任方式；
+   - **Cloudflare DNS-01 权威证书**：使用限定目标区域 `Zone:DNS:Edit` 的 API 令牌通过 TXT 记录签发，无需开放 80/443 入站端口，凭据以 `0600` 权限存放且对日志与导出脱敏；
+5. **内核与服务管理**：从官方来源确定版本并校验 SHA-256 后安装内核；systemd/OpenRC 提供进程守护，精简容器提供启动、停止和状态检查。
 
 已安装节点再次执行安装命令时，将直接打开管理菜单，保留现有域名、端口和密码。卸载成功后再次执行则按全新安装处理。
 
@@ -47,24 +48,26 @@ NAT端口填写示例：服务商映射为`公网19957 → 本机24443/UDP`时�
 buds hy2
 ```
 
-首页上方是 **A 节点管理**，下方是 **B WARP 分流管理**。两区所有操作均在首页预览。先输入 `A` 或 `B` 并回车，再输入该区编号。区内输入 `0` 返回首页，首页输入 `0` 退出，输入 `U` 更新脚本。
+首页上方是 **A 节点管理**，下方是 **B WARP 分流管理**。两区所有操作均在首页预览。先输入 `A` 或 `B` 并回车，再输入该区编号。区内输入 `0` 返回首页，首页输入 `U` 更新脚本、`V` 执行只读端到端节点验收、`R` 回退上一版脚本、`0` 退出。
 
 同时也支持直接运行常见子命令（兼容 `buds hy2 <命令>` 与 `hy2 <命令>`）：
 
 ```bash
-buds hy2 status      # 查看服务运行状态与监听端口
+buds hy2 status      # 查看服务状态、域名解析/橙云预检、证书续签归属与同机网站共存情况
+buds hy2 verify      # 零中断只读端到端验收：拉起临时客户端实测节点握手、对照直连出口与分流出口
 buds hy2 link        # 显示节点连接信息与导入链接
 buds hy2 log         # 查看实时运行日志
 buds hy2 restart     # 重启服务
 buds hy2 stop        # 停止服务
 buds hy2 start       # 启动服务
 buds hy2 client      # 输出客户端配置（原生 YAML、sing-box JSON 与 Mihomo YAML）
-buds hy2 update      # 检查并更新管理脚本至最新版本
-buds hy2 renew-test  # 模拟测试证书自动续签逻辑
-buds hy2 uninstall   # 安全卸载服务
+buds hy2 update      # 检查并更新管理脚本至最新版本（不重启运行中的代理与分流）
+buds hy2 rollback    # 一键回退至上一份管理脚本，并暂停自动更新防止再次覆盖
+buds hy2 renew-test  # 按实际绑定的证书名称模拟测试自动续签与热同步钩子
+buds hy2 uninstall   # 安全卸载服务（保留同机网站、原有证书及其他防火墙规则）
 ```
 
-新装后默认每小时从GitHub的main分支检查一次管理脚本，systemd主机有最多三分钟随机延迟。内容有变化就更新，同版本号的修复也会同步。首页U或`buds hy2 update`可立即更新。自动更新只替换管理脚本，上一份保存在/usr/local/bin/buds.previous。使用buds hy2 auto-update status、disable、enable查看、关闭或启用定时任务。精简容器需要宿主机定时执行更新命令，或提供运行中的cron及每小时任务目录。
+新装后默认每小时从GitHub的main分支检查一次管理脚本，systemd主机有最多三分钟随机延迟。内容有变化就更新，同版本号的修复也会同步。首页U或`buds hy2 update`可立即更新。自动更新只替换管理脚本，上一份保存在`/usr/local/bin/buds.previous`，不会重启运行中的 HY2 或 WARP 服务。若新版管理脚本异常，可执行`buds hy2 rollback`（或首页按 `R`）一步恢复上一份 CLI 并自动暂停每小时自动更新；待远端修复后执行`buds hy2 update && buds hy2 auto-update enable`即可恢复跟随 `main`。精简容器需要宿主机定时执行更新命令，或提供运行中的cron及每小时任务目录。
 
 如果旧版导出的 `client.yaml` 把服务器地址拆成两行，运行 `buds hy2 client` 即可修复。脚本会沿用原公网端口，从服务端配置补回空缺的认证和混淆密码，并保留客户端的带宽和本地监听设置。
 
@@ -117,22 +120,28 @@ buds hy2 warp disable          # 关闭分流
 服务器另有 sing-box 服务时，可以选 **B → 9** 或运行 `buds hy2 warp setup --managed-core` 下载独立内核。新启用的 buds-HY2 分流优先使用这个内核，原有 sing-box 实例继续用自己的配置运行。若分流已经启用，先选 **B → 5** 停止专用分流，再选 **B → 13** 启用，即可切换内核。
 
 如果诊断发现`/etc/resolv.conf`是只含公网 nameserver 的静态文件，可在服务器终端以 root 执行`buds hy2 warp dns-switch`。脚本备份原文件、保留原上游并短暂重启解析服务。查询验证失败时会尝试恢复原配置。以后需要撤销时先执行`buds hy2 warp disable`，再执行`buds hy2 warp dns-restore`。带搜索域、解析选项、容器挂载或其他 DNS 管理器的主机，请按本机管理方式配置 systemd-resolved。OpenRC 或无 systemd 的环境仍可使用 HY2 基础功能。容器启用 WARP 需由宿主机提供 TUN 和网络管理权限。
-内置清单只包含Google系列服务，覆盖搜索、Play、谷歌学术、YouTube、Gemini及相关资源域名。ChatGPT、Claude、GitHub和x.com默认沿用原有出口。列入清单的域名由专用解析器分配虚拟IPv4或IPv6地址，sing-box通过WARP查询真实地址并转发TCP或UDP。
+内置清单只包含Google系列服务，显式覆盖搜索、Play、谷歌学术、YouTube、Gemini（含 `gemini.google.com`、`aistudio.google.com`、`notebooklm.google.com` 等）及相关资源域名。ChatGPT、Claude、GitHub和x.com默认沿用原有出口。列入清单的域名由专用解析器分配虚拟IPv4或IPv6地址，sing-box通过WARP查询真实地址并转发TCP或UDP。
 
-选择 **B → 3**即可管理域名。内置条目与自行添加的条目都支持增删和修改。命令行示例：
+选择 **B → 3**即可管理域名，支持自定义增删改、批量导入、**域名命中查询**以及**常用分组快捷预设**（例如仅让 Gemini / AI Studio 走 WARP 解锁“送中”，保留 Google 搜索与 YouTube 走本机原生高速出口）。命令行示例：
 
 ```bash
-buds hy2 warp domains list                         # 查看当前清单，每行一个域名
+buds hy2 warp domains list                                  # 查看当前清单，每行一个域名
+buds hy2 warp domains match gemini.google.com github.com    # 查询具体域名走 WARP 还是本机直连
+buds hy2 warp domains preset gemini-only                    # 切换为仅 Gemini / AI Studio 走 WARP
+buds hy2 warp domains preset add-openai                     # 一键追加 OpenAI / ChatGPT 相关域名
+buds hy2 warp domains preset add-claude                     # 一键追加 Claude / Anthropic 相关域名
 buds hy2 warp domains add chatgpt.com oaistatic.com
 buds hy2 warp domains remove youtube.com
 buds hy2 warp domains replace google.com scholar.google.com
-buds hy2 warp domains import /root/my-domains.txt  # 用文件替换整份清单
-buds hy2 warp domains reset                        # 用内置 Google 清单替换整份清单
+buds hy2 warp domains import /root/my-domains.txt           # 用文件替换整份清单
+buds hy2 warp domains reset                                 # 恢复内置 Google 全量默认清单
 ```
 
-一条规则匹配该域名及其所有子域名。例如，把`google.com`改成`scholar.google.com`后，谷歌学术仍走WARP，`www.google.com`恢复原出口。若清单内还保留父域名，删除单个子域名条目后仍会匹配父域名。一个服务可能使用多个独立域名，例如YouTube的视频请求还会访问`googlevideo.com`。
+一条规则匹配该域名及其所有子域名。例如，把`google.com`改成`scholar.google.com`后，谷歌学术与独立列出的`gemini.google.com`仍走WARP，`www.google.com`恢复原出口。若清单覆盖了本机节点/网站域名，脚本会明确提示避免回环。一个服务可能使用多个独立域名，例如YouTube的视频请求还会访问`googlevideo.com`。
 
-**日常检测**用B区第2项或`buds hy2 warp check`。它检查内核选路和WARP出口，并对清单覆盖的Google、YouTube逐个测试系统返回的IPv4、IPv6虚拟地址。每个HTTPS探测须返回204。检测失败会显示出错的域名和地址族，检查过程不会重启服务。客户端仍需从实际节点复测。
+**日常分段检测与真实节点验收**：
+- 服务端分流检测用 **B → 2** 或 `buds hy2 warp check`。它独立执行 WARP 隧道探针、系统内核选路、原生出口对照、Google/YouTube 双栈探测（自动区分首次超时重试成功与持续失败）以及 Gemini 页面地区检查；某一项失败不会跳过后续检查，最后输出分段汇总，全过程不重启服务。
+- 真实节点端到端验收用首页 **V** 或 `buds hy2 verify [main|节点名|all]`。脚本在临时目录拉起一次性官方客户端连接运行中的节点，分别验证真实握手、普通域名原生出口、目标域名分流以及同机网站共存状态，不中断任何现有客户端连接。
 
 **已有服务器升级**可在首页按U更新，随后进入B区第15项在线刷新保护。命令行先执行`buds hy2 update`，再运行`buds hy2 nodes reserve-ports`。已启用托管WARP的机器可以执行`buds hy2 warp refresh`，刷新下次启动和巡检使用的文件，当前进程和会话继续运行。早于1.7.3且还没有看门狗单元的安装，可在维护时段使用B区第14项或`buds hy2 warp repair`补齐单元并修复分流，必要时会重启WARP。
 
@@ -187,7 +196,17 @@ Let's Encrypt模式会复用并启用已有续签定时器或cron任务，缺失
 
 必需依赖缺失会明确停止安装，Certbot缺失仍允许使用自签名模式。Arch分支使用现有软件库索引安装依赖，不刷新索引后进行部分升级，也不自动升级整台服务器。
 
-已安装的旧节点可在管理脚本更新后执行`buds hy2 renew-hook`，将原版HY2 Certbot钩子迁移到热更新方式。命令核对原钩子内容，保留定制钩子。新钩子只处理对应证书，核对域名和私钥后替换文件，已建立的连接继续使用原会话。[Hysteria TLS 配置](https://v2.hysteria.network/docs/advanced/Full-Server-Config/#tls)
+已安装的旧节点可在管理脚本更新后执行`buds hy2 renew-hook`，将原版HY2 Certbot钩子迁移到热更新方式。命令默认保护并保留管理员定制钩子（普通脚本更新绝不覆盖）；如需自动备份定制钩子并切换为标准零停机热同步钩子，可执行`buds hy2 renew-hook --migrate-custom`。新钩子按证书名称（`RENEWED_LINEAGE`）精确匹配，核对域名和私钥后原子替换文件，已建立的HY2连接和同机Nginx服务均无需重启。[Hysteria TLS 配置](https://v2.hysteria.network/docs/advanced/Full-Server-Config/#tls)
+
+### 功能兼容矩阵
+
+| 功能模块 | 运行依赖 | 适用与降级说明 |
+| :--- | :--- | :--- |
+| **基础 HY2 主节点** | Linux + Bash + root + `curl` + `openssl` + 公网 UDP 映射 | 兼容 systemd、OpenRC 及无 init 精简容器；已跑 Debian / Alpine 容器真实验收 |
+| **证书复用与 DNS-01** | Certbot（DNS-01 另需 `certbot-dns-cloudflare`） | 无 80 端口或同机已有网站可选复用现有证书、Cloudflare DNS-01 或自签名指纹锁定 |
+| **多节点与主节点在线编辑** | systemd + Python 3.6+ + `ss` + `flock` + OpenSSL（编辑主节点需 PyYAML） | OpenRC / 精简容器仍可正常启停、导出和验收主节点 |
+| **系统级 WARP 域名分流** | systemd + `systemd-resolved` (`127.0.0.53`) + `/dev/net/tun` + `iproute2` + `sing-box` 1.12+ | 默认关闭；缺少 TUN 或非 systemd 主机不影响安装和使用基础 HY2 节点 |
+| **自动更新与一键回退** | systemd timer 或运行中的 `cron` + `flock` | `buds hy2 update` 与 `buds hy2 rollback` 均只替换 CLI，不重启运行中的代理 |
 
 全新安装会为原生客户端配置本机SOCKS5入口`127.0.0.1:1080`。新装的网络调优仅在需要时提高UDP套接字缓冲区上限。卸载会保留配置目录内的其他文件、管理员的systemd附加配置及其他程序占用的快捷命令。
 

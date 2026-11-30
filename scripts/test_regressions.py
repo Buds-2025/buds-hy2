@@ -430,7 +430,10 @@ if python3 policy.py render ipv4.json selected . family; then exit 9; fi
         route = config["route"]["rules"]
         resolves = [rule for rule in route if rule["action"] == "resolve"]
         self.assertEqual(resolves[0]["strategy"], "ipv6_only")
-        self.assertEqual(set(resolves[0]["domain_suffix"]), {"gemini.google.com", "geminiweb-pa.clients6.google.com"})
+        self.assertEqual(set(resolves[0]["domain_suffix"]), {
+            "gemini.google.com", "geminiweb-pa.clients6.google.com",
+            "aistudio.google.com", "alkalimakersuite-pa.clients6.google.com", "notebooklm.google.com",
+        })
         self.assertEqual(resolves[1]["strategy"], "prefer_ipv4")
         self.assertEqual(route[route.index(resolves[0]) + 1], {
             "domain_suffix": resolves[0]["domain_suffix"], "action": "route", "outbound": "warp"})
@@ -2118,6 +2121,255 @@ INPUT
 """, "install.sh")
         self.assertIn("20005", output)
 
+    def test_cloudflare_proxy_ip_detection_and_coexistence_precheck(self):
+        out = self.shell(r"""
+for cf_ip in 104.16.1.2 172.64.5.6 198.41.129.1 2606:4700::6810:102; do
+    is_cloudflare_proxy_ip "$cf_ip" || exit 9
+done
+for plain_ip in 1.1.1.1 8.8.8.8 64.188.31.169 203.0.113.10 2606:4700:4700::1111; do
+    if is_cloudflare_proxy_ip "$plain_ip"; then exit 9; fi
+done
+ss() {
+    cat <<'SS'
+tcp LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=101,fd=6))
+tcp LISTEN 0 511 [::]:443 [::]:* users:(("nginx",pid=101,fd=7))
+udp UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:(("caddy",pid=202,fd=8))
+SS
+}
+inspect_web_coexistence "  "
+""")
+        self.assertIn("TCP 80 (IPv4, nginx)", out)
+        self.assertIn("TCP 443 (IPv6, nginx)", out)
+        self.assertIn("UDP 443 已被 caddy 占用（如 HTTP/3 QUIC）", out)
+        manager = self.node_manager()
+        (self.config / "config.yaml").touch()
+        def mock_run(*args, **kwargs):
+            if args[:2] == ("ss", "-H"):
+                return SimpleNamespace(stdout='UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=101,fd=9))\n')
+            return SimpleNamespace(stdout="0")
+        manager["run"] = mock_run
+        reserves, _ = manager["port_conflicts"]("work")
+        self.assertTrue(any(span == (443, 443) and "HTTP/3" in desc for span, desc in reserves))
+
+    def test_certificate_reuse_multi_site_webroot_and_cloudflare_dns01(self):
+        self.certificates()
+        openssl_bin = shlex.quote(Path(OPENSSL).as_posix())
+        # Create a SAN certificate under a non-domain lineage name ("wildcard-site") covering node.example.com.
+        san_cnf = self.directory / "san.cnf"
+        san_cnf.write_text(
+            "[req]\nprompt=no\ndistinguished_name=dn\nreq_extensions=ext\n"
+            "[dn]\nCN=example.com\n[ext]\nsubjectAltName=DNS:example.com,DNS:*.example.com\n",
+            encoding="utf-8",
+        )
+        subprocess.run([OPENSSL, "req", "-new", "-key", str(self.config / "server.key"),
+                        "-config", str(san_cnf), "-out", str(self.directory / "san.csr")],
+                       check=True, capture_output=True)
+        subprocess.run([OPENSSL, "x509", "-req", "-in", str(self.directory / "san.csr"),
+                        "-days", "30", "-CA", str(self.config / "ca.crt"), "-CAkey", str(self.config / "ca.key"),
+                        "-CAcreateserial", "-extensions", "ext", "-extfile", str(san_cnf),
+                        "-out", str(self.directory / "san.crt")],
+                       check=True, capture_output=True)
+        live = self.directory / "etc/letsencrypt/live/wildcard-site"
+        live.mkdir(parents=True)
+        (live / "fullchain.pem").write_bytes(
+            (self.directory / "san.crt").read_bytes() + (self.config / "ca.crt").read_bytes()
+        )
+        shutil.copy(self.config / "server.key", live / "privkey.pem")
+        # Remove pre-existing server.crt/key in config so reuse must populate them.
+        (self.config / "server.crt").unlink()
+        (self.config / "server.key").unlink()
+        out = self.shell(f"""
+openssl() {{ {openssl_bin} "$@"; }}
+success() {{ echo "$*"; }}
+export -f openssl chown
+IS_NAT=false; IS_CONTAINER=false; HAVE_CERTBOT=true; DOMAIN=node.example.com
+ufw() {{ echo "ufw $*" >> "$ACTION_FILE"; return 0; }}
+certbot() {{ echo "certbot $*" >> "$ACTION_FILE"; return 0; }}
+configure_renewal() {{ echo renewal-ok >> "$ACTION_FILE"; }}
+setup_certificates <<<'1'
+get_cert_lineage node.example.com
+""", "install.sh")
+        self.assertIn("已安全复用现有证书 (wildcard-site)", out)
+        self.assertEqual(out.splitlines()[-1], "wildcard-site")
+        self.assertNotIn("certbot", self.actions())
+        self.assertNotIn("ufw", self.actions())
+        self.assertTrue((self.config / "server.crt").is_file())
+        # Verify renew_test selects the reused lineage name ("wildcard-site") rather than domain.
+        self.actions()
+        (self.directory / "actions").write_text("")
+        self.shell(f"""
+openssl() {{ {openssl_bin} "$@"; }}
+is_cert_self_signed() {{ return 1; }}
+get_domain() {{ echo node.example.com; }}
+certbot() {{ echo "$*" >> "$ACTION_FILE"; }}
+renew_test
+""")
+        self.assertEqual(self.actions().strip(), "renew --cert-name wildcard-site --dry-run --run-deploy-hooks")
+
+        # Multi-site Nginx webroot matching by server_name across sites-enabled.
+        sites = self.directory / "etc/nginx/sites-enabled"
+        sites.mkdir(parents=True)
+        w_other = self.directory / "var/www/other"
+        w_node = self.directory / "var/www/node"
+        w_other.mkdir(parents=True); w_node.mkdir(parents=True)
+        (sites / "00-other.conf").write_text(f"server {{\n  server_name other.org;\n  root {self.sandbox}/var/www/other;\n}}\n")
+        (sites / "10-node.conf").write_text(f"server {{\n  server_name *.example.com;\n  root {self.sandbox}/var/www/node;\n}}\n")
+        matched_root = self.shell("find_nginx_webroot node.example.com\n").strip()
+        self.assertEqual(matched_root, f"{self.sandbox}/var/www/node")
+
+        # Cloudflare DNS-01 secret permissions, token redaction on failure, and cleanup.
+        secret_token = "cf_secret_token_AbCdEfGh1234567890XYZ"
+        fail_out = self.shell(f"""
+certbot() {{
+    if [[ "$1" == plugins ]]; then echo "dns-cloudflare"; return 0; fi
+    echo "Error with token {secret_token}" >&2
+    return 1
+}}
+if issue_cloudflare_dns01_cert node.example.com <<<'{secret_token}' 2>&1; then exit 9; fi
+""")
+        self.assertIn("[REDACTED]", fail_out)
+        self.assertNotIn(secret_token, fail_out)
+        secret_file = self.directory / "etc/letsencrypt/.secrets/buds-hy2-cloudflare-node.example.com.ini"
+        self.assertFalse(secret_file.exists())
+        self.shell(f"""
+certbot() {{
+    if [[ "$1" == plugins ]]; then echo "dns-cloudflare"; return 0; fi
+    [[ -f "$SANDBOX/etc/letsencrypt/.secrets/buds-hy2-cloudflare-node.example.com.ini" ]] || return 1
+    return 0
+}}
+issue_cloudflare_dns01_cert node.example.com <<<'{secret_token}'
+""")
+        self.assertTrue(secret_file.is_file())
+        self.assertIn(secret_token, secret_file.read_text())
+
+        # Custom hook preservation by default vs explicit --migrate-custom backup.
+        hook = self.directory / "etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh"
+        hook.write_text("#!/usr/bin/env bash\necho custom-nginx-and-hy2\n")
+        self.node_config()
+        self.shell("if upgrade_cert_hook 2>/dev/null; then exit 9; fi\n")
+        self.assertIn("custom-nginx-and-hy2", hook.read_text())
+        self.shell(f"openssl() {{ {openssl_bin} \"$@\"; }}; upgrade_cert_hook --migrate-custom\n")
+        self.assertEqual(self.shell(f"openssl() {{ {openssl_bin} \"$@\"; }}; cert_hook_kind \"$SANDBOX/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh\"\n").strip(), "current")
+        self.assertTrue(list(self.config.glob("hysteria-sync.sh.bak.*")))
+
+    def test_warp_check_runs_all_stages_independently_and_domain_presets(self):
+        python = shlex.quote(Path(sys.executable).as_posix())
+        out = self.shell(f'python3() {{ {python} -X utf8 "$@"; }}\n' + r"""
+mkdir -p "$WARP_DIR"
+printf '%s\n' google.com youtube.com gemini.google.com > "$WARP_DIR/domains"
+printf '%s\n' '{"route":{"rules":[{"ip_cidr":"198.18.240.3/32"}]}}' > "$WARP_DIR/config.json"
+has_systemd() { :; }
+flock() { :; }
+systemctl() { [[ "$1" == is-active ]]; }
+warp_tunnel_probe() { echo "WARP 隧道 HTTPS 出口验证通过。 地区 US（Cloudflare）"; return 0; }
+warp_verify() { echo "gemini.google.com → buds-warp0 198.18.248.9"; return 0; }
+warp_trace() { echo "www.cloudflare.com  warp=off "; return 0; }
+warp_target_check() { echo "www.youtube.com IPv6 业务探测失败" >&2; return 1; }
+warp_gemini_check() { echo "Gemini IPv4 入口：HTTP 200（第1次成功，0.2 秒）· 未登录页面地区标记 USA"; return 0; }
+if warp_manage check 2>&1; then exit 9; fi
+""")
+        # Even though warp_target_check failed, warp_gemini_check MUST run and summary MUST appear!
+        self.assertIn("www.youtube.com IPv6 业务探测失败", out)
+        self.assertIn("Gemini IPv4 入口：HTTP 200", out)
+        self.assertIn("诊断汇总 → WARP隧道:通过 · 系统选路:通过 · 原生对照:通过 · Google/YouTube:失败 · Gemini:通过", out)
+
+        # Transient first timeout followed by retry 204 succeeds in warp_target_check.
+        retry_out = self.shell(r"""
+warp_domain_selected() { [[ "$1" == www.youtube.com ]]; }
+python3() { cat >/dev/null; printf '%s\n' '6 fd42:6275:6473:1::8'; }
+echo 0 > "$SANDBOX/att"
+curl() {
+    local att=$(( $(<"$SANDBOX/att") + 1 ))
+    echo "$att" > "$SANDBOX/att"
+    if (( att == 1 )); then echo "000 12.0"; return 28; fi
+    echo "204 0.35"
+    return 0
+}
+warp_target_check 2>&1
+""")
+        self.assertIn("首次超时后第 2 次重试成功", retry_out)
+
+        # Domain presets (gemini-only, openai, claude) and match query + self-domain warning.
+        self.node_config()
+        preset_out = self.shell(f'python3() {{ {python} -X utf8 "$@"; }}\n' + r"""
+rm -rf "$WARP_DIR"
+flock() { :; }
+warp_manage domains preset gemini-only
+warp_manage domains match gemini.google.com www.youtube.com aistudio.google.com
+warp_manage domains preset add-openai
+warp_manage domains match chatgpt.com
+warp_manage domains add example.com 2>&1
+""")
+        self.assertIn("gemini.google.com → 走 WARP 分流", preset_out)
+        self.assertIn("aistudio.google.com → 走 WARP 分流", preset_out)
+        self.assertIn("www.youtube.com → 走本机原有直连出口", preset_out)
+        self.assertIn("chatgpt.com → 走 WARP 分流", preset_out)
+        self.assertIn("覆盖了本机节点/站点域名 node.example.com", preset_out)
+
+    def test_cli_rollback_disables_auto_update_and_verify_nodes_end_to_end(self):
+        cli = self.directory / "usr/local/bin/buds"
+        cli.parent.mkdir(parents=True)
+        prev_text = '#!/usr/bin/env bash\nSCRIPT_VERSION="1.8.0"\necho "buds-hy2 v1.8.0"\n# end buds-hy2 CLI\n'
+        bad_text = '#!/usr/bin/env bash\nSCRIPT_VERSION="1.8.1"\necho "buds-hy2 v1.8.1"\n# end buds-hy2 CLI\n'
+        cli.write_text(bad_text, newline="\n")
+        cli.with_name("buds.previous").write_text(prev_text, newline="\n")
+        out = self.shell("""
+has_systemd() { :; }
+flock() { :; }
+mkdir -p "$SANDBOX/etc/systemd/system"
+auto_update enable
+[[ -f "$SANDBOX/etc/systemd/system/buds-hy2-update.timer" ]]
+rollback_script
+[[ ! -e "$SANDBOX/etc/systemd/system/buds-hy2-update.timer" ]]
+""")
+        self.assertIn("回退至 v1.8.0", out)
+        self.assertIn("已同时暂停每小时自动更新", out)
+        self.assertEqual(cli.read_text(), prev_text)
+        self.assertEqual(cli.with_name("buds.rolled-back").read_text(), bad_text)
+        self.assertNotIn("hysteria-server", self.actions())
+
+        # End-to-end read-only verify_nodes with mocked hysteria client & curl probes.
+        self.certificates()
+        self.node_config()
+        core = self.directory / "usr/local/bin/hysteria"
+        core.write_text('#!/usr/bin/env bash\nsleep 2\n', newline="\n")
+        core.chmod(0o755)
+        (self.directory / "actions").write_text("")
+        verify_out = self.shell("""
+has_systemd() { :; }
+systemctl() { echo "systemctl $*" >> "$ACTION_FILE"; [[ "$1" == is-active && "$3" == hysteria-server ]]; }
+resolve_domain_ipv4() { echo 203.0.113.20; }
+ss() {
+    if [[ "$*" == *-lntp* ]]; then echo 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=55,fd=6))'
+    elif [[ "$*" == *-lnt* ]]; then echo 'LISTEN 0 128 127.0.0.1:31080 0.0.0.0:*'; fi
+}
+python3() { echo 31080; }
+curl() {
+    case "$*" in
+        *--resolve*127.0.0.1*) printf '200' ;;
+        *socks5h://*trace*) printf 'warp=off\\nloc=US\\n' ;;
+        *socks5h://*generate_204*)
+            local prev=""
+            for arg in "$@"; do
+                if [[ "$prev" == "-o" ]]; then printf 'source=warp' > "$arg"; fi
+                prev="$arg"
+            done
+            printf '204 0.12' ;;
+        *socks5://*ip-probe*) printf 'source=native-ip\\n' ;;
+        *socks5h://*https://node.example.com/*) return 7 ;;
+    esac
+}
+BUDS_VERIFY_IP_URL="http://198.51.100.1/ip-probe" verify_nodes all
+""")
+        self.assertIn("真实握手与对照站：成功（经节点访问普通域名 → warp=off loc=US）", verify_out)
+        self.assertIn("经节点按域名访问目标：HTTP 204", verify_out)
+        self.assertIn("客户端预解析真实 IP 边界：source=native-ip", verify_out)
+        self.assertIn("切勿放宽服务端出站隔离", verify_out)
+        # Ensure verify_nodes NEVER stopped or restarted any service!
+        for action in self.actions().splitlines():
+            self.assertNotIn("restart", action)
+            self.assertNotIn("stop", action)
+
 def verify_linux_source_ports():
     import socket
     if os.geteuid() != 0 or os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net"):
@@ -2153,9 +2405,24 @@ def verify_linux_source_ports():
         remaining = subprocess.check_output(["sysctl", "-n", key], text=True).strip()
         if remaining != "40123,42500" or target.exists():
             raise AssertionError("External reservation ownership was lost")
+        # Also verify kernel split-route table isolation between native interface and buds-warp0 TUN/dummy.
+        if shutil.which("ip"):
+            subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+            subprocess.run(["ip", "link", "add", "eth-native", "type", "dummy"], check=True)
+            subprocess.run(["ip", "addr", "add", "198.51.100.2/24", "dev", "eth-native"], check=True)
+            subprocess.run(["ip", "link", "set", "eth-native", "up"], check=True)
+            subprocess.run(["ip", "route", "add", "default", "via", "198.51.100.1", "dev", "eth-native"], check=True)
+            subprocess.run(["ip", "link", "add", "buds-warp0", "type", "dummy"], check=True)
+            subprocess.run(["ip", "addr", "add", "198.18.240.1/32", "dev", "buds-warp0"], check=True)
+            subprocess.run(["ip", "link", "set", "buds-warp0", "up"], check=True)
+            subprocess.run(["ip", "route", "add", "198.18.248.0/21", "dev", "buds-warp0"], check=True)
+            split_dev = json.loads(subprocess.check_output(["ip", "-j", "route", "get", "198.18.248.10"], text=True))[0]["dev"]
+            direct_dev = json.loads(subprocess.check_output(["ip", "-j", "route", "get", "1.1.1.1"], text=True))[0]["dev"]
+            if split_dev != "buds-warp0" or direct_dev != "eth-native":
+                raise AssertionError(f"Unexpected dual-egress kernel routes: split={split_dev}, direct={direct_dev}")
     finally:
         case.doCleanups()
-    print("Kernel sysctl reload, 512 concurrent UDP binds and reservation cleanup passed.")
+    print("Kernel sysctl reload, 512 concurrent UDP binds, reservation cleanup, and dual-egress routes passed.")
 
 
 if __name__ == "__main__":
