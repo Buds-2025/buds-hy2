@@ -48,13 +48,14 @@ NAT端口填写示例：服务商映射为`公网19957 → 本机24443/UDP`时�
 buds hy2
 ```
 
-首页上方是 **A 节点管理**，下方是 **B WARP 分流管理**。两区所有操作均在首页预览。先输入 `A` 或 `B` 并回车，再输入该区编号。区内输入 `0` 返回首页，首页输入 `U` 更新脚本、`V` 执行只读端到端节点验收、`R` 回退上一版脚本、`0` 退出。
+首页分为 **A 节点管理**、**B WARP 分流管理**、**C 端口与防火墙** 三个功能区，所有操作均在首页预览。先输入 `A`、`B` 或 `C` 并回车，再输入该区编号。区内输入 `0` 返回首页，首页输入 `U` 更新脚本、`V` 执行只读端到端节点验收、`R` 回退上一版脚本、`0` 退出。
 
 同时也支持直接运行常见子命令（兼容 `buds hy2 <命令>` 与 `hy2 <命令>`）：
 
 ```bash
 buds hy2 status      # 查看服务状态、域名解析/橙云预检、证书续签归属与同机网站共存情况
 buds hy2 verify      # 零中断只读端到端验收：拉起临时客户端实测节点握手、对照直连出口与分流出口
+buds hy2 ports       # 查看主机防火墙已开放/封禁端口、公网监听进程与残留转发规则（支持 open/close/check/clean-dnat）
 buds hy2 link        # 显示节点连接信息与导入链接
 buds hy2 log         # 查看实时运行日志
 buds hy2 restart     # 重启服务
@@ -94,6 +95,22 @@ buds hy2 nodes delete personal --yes
 脚本检查托管节点的端口、正在监听的 UDP 套接字和可识别的本机 UDP 转发规则。启用 UFW 的服务器会自动添加节点所需的 UDP 入站规则。其他防火墙及服务商安全组由管理员放行。NAT VPS 用 `--public-ports` 填写实际映射后的公网端口或范围。新增本地端口跳跃需要 Hysteria 2.12.3 或更新版本，以及配置本机转发规则的权限。2.12.3 修复了旧版跳跃规则会误重定向其它出站 UDP 流量的问题。[端口跳跃文档](https://v2.hysteria.network/docs/advanced/Port-Hopping/)、[Hysteria 2 更新日志](https://v2.hysteria.network/docs/Changelog/)
 
 自动编辑和新增节点需要 systemd、Python 3.6 或更新版本、`ss`、`flock` 和 OpenSSL。编辑主节点 YAML 还需要 PyYAML，脚本按字段修改并保留其他配置。修改运行中的主节点服务配置会短暂重启主节点；仅改公网映射或客户端地址无需重启。启动失败时会尝试恢复原配置和运行状态。OpenRC 和无 systemd 的环境可在节点区查看和启停主节点。
+
+### 主机端口与防火墙管理
+
+在面板首页输入 **C** 进入端口与防火墙管理，或直接执行 `buds hy2 ports` 子命令。脚本自动识别并适配主机当前生效的 `UFW`、`firewalld` 或 `iptables/ip6tables`（自动联动 `netfilter-persistent`、`/etc/iptables/rules.v4+v6` 或 OpenRC `iptables save` 持久化），支持单端口、多端口列表及连续端口范围，并可指定 `TCP+UDP`（`both`）、仅 `TCP` 或仅 `UDP`：
+
+```bash
+buds hy2 ports list                                      # 展示显式放行/封禁规则、公网活动监听进程及 PREROUTING 转发巡检
+buds hy2 ports open 17456 8880 15440 28422 54987         # 默认同时开放 TCP + UDP（含 PREROUTING 防残留转发劫持保护）
+buds hy2 ports open 8443 --proto tcp                     # 仅开放指定协议（也可写为 8443/tcp 15440/udp）
+buds hy2 ports close 8880 --proto both --yes             # 关闭外部入站访问（自动保护本机 127.0.0.1 回环与出站已建立连接回包）
+buds hy2 ports check 8880 54987                          # 诊断指定端口的监听进程、防火墙策略与转发劫持情况
+buds hy2 ports clean-dnat --yes                          # 自动扫描并清理指向无监听死端口的残留 PREROUTING DNAT/REDIRECT 规则
+buds hy2 ports reset --yes                               # 撤回由端口管理器创建的自定义放行/封禁规则（不影响 HY2 与系统原有规则）
+```
+
+安全边界保护：关闭端口时会自动识别并硬性拦截当前 `sshd` 远程登录端口（防服务器失联）与托管中的 HY2 节点端口；触及正在监听的 `80/443` 网站端口时需显式确认。即使主机 `iptables INPUT` 默认策略为 `ACCEPT`，执行 `close` 也会按状态检测（`! -i lo ... --ctstate NEW -j DROP`）精确阻断外部新入站连接，不影响本机回环反代与正常出站流量。云厂商控制台安全组（若有）仍需在云平台侧同步放行。
 
 ### WARP 系统级域名分流
 

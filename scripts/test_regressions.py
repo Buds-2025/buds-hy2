@@ -128,6 +128,7 @@ nodes_menu <<'INPUT'
         output = self.shell(r'''check_remote_version() { echo "$SCRIPT_VERSION"; }
 nodes_menu() { echo A >> "$ACTION_FILE"; }
 warp_menu() { echo B >> "$ACTION_FILE"; }
+ports_menu() { echo C >> "$ACTION_FILE"; }
 update_script() { echo U >> "$ACTION_FILE"; return 1; }
 show_menu <<'INPUT'
 1
@@ -136,17 +137,20 @@ show_menu <<'INPUT'
 8
 a
 B
+c
 A
 b
+C
 u
 0
 INPUT
 ''')
-        self.assertEqual(self.actions().splitlines(), ["A", "B", "A", "B", "U"])
-        self.assertEqual(output.count("请先输入 A 或 B"), 4)
+        self.assertEqual(self.actions().splitlines(), ["A", "B", "C", "A", "B", "C", "U"])
+        self.assertEqual(output.count("请先输入 A、B 或 C"), 4)
         nodes = output.split("A 节点管理", 1)[1].split("B WARP 分流管理", 1)[0]
-        warp = output.split("B WARP 分流管理", 1)[1].split("U. 更新脚本", 1)[0]
-        for menu, n in ((nodes, 14), (warp, 15)):
+        warp = output.split("B WARP 分流管理", 1)[1].split("C 端口与防火墙", 1)[0]
+        ports_sec = output.split("C 端口与防火墙", 1)[1].split("U. 更新脚本", 1)[0]
+        for menu, n in ((nodes, 14), (warp, 15), (ports_sec, 6)):
             self.assertEqual(list(map(int, re.findall(r"\b(\d+)\. ", menu))), list(range(1, n + 1)))
 
     def test_panel_logo_and_numbered_grid_at_different_widths(self):
@@ -156,8 +160,8 @@ INPUT
 
         for width, columns in ((32, 1), (38, 1), (52, 2), (80, 3), (120, 3)):
             with self.subTest(width=width):
-                output = self.shell(f"COLUMNS={width}\nw=$(panel_width)\npanel_logo \"$w\"\necho '---'\nnodes_options \"$w\"\n")
-                logo, menu = output.split("---\n")
+                output = self.shell(f"COLUMNS={width}\nw=$(panel_width)\npanel_logo \"$w\"\necho '---'\nnodes_options \"$w\"\necho '---'\nports_options \"$w\"\n")
+                logo, menu, pmenu = output.split("---\n")
                 self.assertNotIn("\x1b", output)
                 self.assertIn("✧", logo)
                 self.assertIn("✦", logo)
@@ -167,7 +171,8 @@ INPUT
                 self.assertEqual(len(logo.splitlines()), 10 if width < 38 else 6)
                 self.assertLessEqual(max(map(cells, output.splitlines())), width)
                 self.assertEqual(len(menu.splitlines()), (14 + columns - 1) // columns)
-                for line in menu.splitlines():
+                self.assertEqual(len(pmenu.splitlines()), (6 + columns - 1) // columns)
+                for line in menu.splitlines() + pmenu.splitlines():
                     # Numbers are right-aligned so their periods share a column.
                     ends = [cells(line[:m.end()]) for m in re.finditer(r"\d+\.", line)]
                     self.assertEqual(ends, [4 + i * 26 for i in range(len(ends))])
@@ -2660,6 +2665,197 @@ warp_manage egress-family
         healed_resolves = [r for r in healed_cfg["route"]["rules"] if r.get("action") == "resolve"]
         self.assertEqual(len(healed_resolves), 1)
         self.assertEqual(healed_resolves[0]["strategy"], "ipv6_only")
+
+    def test_ports_menu_and_cross_backend_port_manager(self):
+        python = shlex.quote(Path(sys.executable).as_posix())
+        # 1. Interactive C menu dispatch across options 1-6 (open/close/clean-dnat/check/reset + cancellations).
+        menu_out = self.shell(r"""
+ports_manage() {
+    echo "ports $*" >> "$ACTION_FILE"
+    if [[ "$1" == clean-dnat && "${2:-}" != --yes ]]; then
+        echo "检测到残留规则"
+        return 1
+    fi
+    return 0
+}
+ports_menu <<'INPUT'
+1
+2
+17456 8880
+1
+2
+15440
+3
+3
+8880
+2
+n
+3
+8880
+2
+y
+4
+n
+4
+y
+5
+17456 54987
+6
+n
+6
+y
+0
+INPUT
+""")
+        self.assertIn("已取消关闭端口", menu_out)
+        self.assertIn("已取消清理", menu_out)
+        self.assertIn("已取消清空", menu_out)
+        self.assertEqual(self.actions().splitlines(), [
+            "ports list",
+            "ports open 17456 8880 --proto both",
+            "ports open 15440 --proto udp",
+            "ports close 8880 --proto tcp --yes",
+            "ports clean-dnat",
+            "ports clean-dnat",
+            "ports clean-dnat --yes",
+            "ports check 17456 54987",
+            "ports reset --yes",
+        ])
+
+        # 2. End-to-end stateful mock of iptables/ip6tables (INPUT ACCEPT + orphan nat PREROUTING DNAT) + ss listeners!
+        self.node_config(public="28965-49652", local="28965-49652")
+        ssh_dir = self.directory / "etc/ssh"
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        (ssh_dir / "sshd_config").write_text("Port 22\n", encoding="utf-8")
+        ipt_dir = self.directory / "etc/iptables"
+        ipt_dir.mkdir(parents=True, exist_ok=True)
+        state_dir = self.directory / "ipt_state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "v4_filter").write_text("-P INPUT ACCEPT\n-A INPUT -p udp --dport 28965:49652 -m comment --comment buds-hy2 -j ACCEPT\n", encoding="utf-8")
+        (state_dir / "v6_filter").write_text("-P INPUT ACCEPT\n", encoding="utf-8")
+        (state_dir / "v4_nat").write_text(
+            "-P PREROUTING ACCEPT\n"
+            "-A PREROUTING -p udp -m udp --dport 34679:59872 -j DNAT --to-destination :18569\n"
+            "-A PREROUTING -p udp -m udp --dport 61000:61010 -j DNAT --to-destination :15440\n",
+            encoding="utf-8",
+        )
+        (state_dir / "v6_nat").write_text(
+            "-P PREROUTING ACCEPT\n"
+            "-A PREROUTING -p udp -m udp --dport 45434:55632 -j DNAT --to-destination :23178\n",
+            encoding="utf-8",
+        )
+
+        # Create portable Python-backed mock binaries for iptables, ip6tables, iptables-save, ip6tables-save, ss
+        bin_dir = self.directory / "mockbin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        mock_ipt = bin_dir / "ipt_sim.py"
+        mock_ipt.write_text(r'''import pathlib, sys
+state = pathlib.Path(sys.argv[1])
+fam = sys.argv[2]
+mode = sys.argv[3]
+args = sys.argv[4:]
+table = "filter"
+rest = []
+i = 0
+while i < len(args):
+    if args[i] == "-t" and i + 1 < len(args):
+        table = args[i + 1]; i += 2
+    else:
+        rest.append(args[i]); i += 1
+fpath = state / f"{fam}_{table}"
+lines = fpath.read_text(encoding="utf-8").splitlines() if fpath.is_file() else [f"-P {'PREROUTING' if table=='nat' else 'INPUT'} ACCEPT"]
+if mode == "save":
+    if "-t" in args:
+        print(f"*{table}")
+        for l in lines:
+            print(l)
+        print("COMMIT")
+    else:
+        for t in ("filter", "nat"):
+            p = state / f"{fam}_{t}"
+            if p.is_file():
+                print(f"*{t}")
+                print(p.read_text(encoding="utf-8").rstrip())
+                print("COMMIT")
+    sys.exit(0)
+if rest[:1] == ["-S"]:
+    for l in lines:
+        print(l)
+    sys.exit(0)
+op = rest[0]
+chain = rest[1]
+idx_rest = 2
+if op == "-I" and len(rest) > 2 and rest[2].isdigit():
+    idx_rest = 3
+rule_line = f"-A {chain} " + " ".join(rest[idx_rest:])
+if op == "-C":
+    sys.exit(0 if rule_line in lines else 1)
+elif op == "-I":
+    lines.insert(1 if lines and lines[0].startswith("-P ") else 0, rule_line)
+    fpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+elif op == "-D":
+    if rule_line not in lines:
+        sys.exit(1)
+    lines.remove(rule_line)
+    fpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+''', encoding="utf-8")
+
+        for tool, fam, mode in (
+            ("iptables", "v4", "cli"),
+            ("ip6tables", "v6", "cli"),
+            ("iptables-save", "v4", "save"),
+            ("ip6tables-save", "v6", "save"),
+        ):
+            sh_file = bin_dir / tool
+            sh_file.write_text(f'#!/usr/bin/env bash\nexec {python} "{mock_ipt.as_posix()}" "{state_dir.as_posix()}" {fam} {mode} "$@"\n', newline="\n")
+            sh_file.chmod(0o755)
+
+        ss_file = bin_dir / "ss"
+        ss_file.write_text(
+            '#!/usr/bin/env bash\ncat <<\'EOF\'\n'
+            'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=10,fd=3))\n'
+            'tcp LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=20,fd=6))\n'
+            'tcp LISTEN 0 128 127.0.0.1:3789 0.0.0.0:* users:(("node",pid=30,fd=8))\n'
+            'udp UNCONN 0 0 *:15440 *:* users:(("sing-box",pid=40,fd=11))\n'
+            'udp UNCONN 0 0 *:28965 *:* users:(("hysteria",pid=50,fd=4))\n'
+            'EOF\n',
+            newline="\n",
+        )
+        ss_file.chmod(0o755)
+
+        bash_bin_dir = self.sandbox + "/mockbin"
+        ports_out = self.shell(f'python3() {{ {python} -X utf8 "$@"; }}\nexport PATH="{bash_bin_dir}:$PATH"\n' + r"""
+flock() { :; }
+# Open 5 ports (TCP+UDP)
+ports_manage open "17456 8880 15440 28422 54987" --proto both
+# Check & List should flag dead :18569 and :23178 DNAT rules while keeping live :15440 DNAT healthy!
+ports_manage list
+ports_manage check 8880 54987
+# Safety guards MUST block SSH port 22, HY2 hopping port 29000/udp, and unconfirmed web port 443/tcp!
+if ports_manage close 22 --proto tcp --yes 2>/dev/null; then exit 9; fi
+if ports_manage close 29000 --proto udp --yes 2>/dev/null; then exit 9; fi
+if ports_manage close 443 --proto tcp 2>/dev/null; then exit 9; fi
+# Closing 8880/tcp on an INPUT ACCEPT firewall MUST install stateful non-loopback DROP rule!
+ports_manage close 8880 --proto tcp --yes
+# Clean orphan DNAT rules: removes :18569 and :23178 while preserving live :15440!
+ports_manage clean-dnat --yes
+""")
+        self.assertIn("已开放端口：17456/TCP、17456/UDP、8880/TCP", ports_out)
+        self.assertIn("残留死规则（目标 :18569 无监听进程", ports_out)
+        self.assertIn("仅本机回环监听（外部不可直连）：3789/tcp(node)", ports_out)
+        self.assertIn("已清理 2 条残留 PREROUTING 转发规则", ports_out)
+        # Verify rules.v4 persisted stateful DROP for 8880/tcp, kept buds-hy2, removed dead :18569 DNAT, kept live :15440 DNAT!
+        saved_v4 = (ipt_dir / "rules.v4").read_text(encoding="utf-8")
+        self.assertIn("! -i lo -p tcp --dport 8880 -m conntrack --ctstate NEW -m comment --comment buds-port-block -j DROP", saved_v4)
+        self.assertIn("--comment buds-hy2", saved_v4)
+        self.assertNotIn(":18569", saved_v4)
+        self.assertIn(":15440", saved_v4)
+        # Reset removes all buds-open-port and buds-port-block rules while keeping buds-hy2 intact!
+        self.shell(f'python3() {{ {python} -X utf8 "$@"; }}\nexport PATH="{bash_bin_dir}:$PATH"\nflock() {{ :; }}\nports_manage reset --yes\n')
+        after_reset = (ipt_dir / "rules.v4").read_text(encoding="utf-8")
+        self.assertNotIn("buds-open-port", after_reset)
+        self.assertNotIn("buds-port-block", after_reset)
+        self.assertIn("buds-hy2", after_reset)
 
 def verify_linux_source_ports():
     import socket

@@ -16,7 +16,7 @@ OVERRIDE_DIR="/etc/systemd/system/hysteria-server.service.d"
 OVERRIDE_FILE="${OVERRIDE_DIR}/override.conf"
 SERVICE_FILE="/etc/systemd/system/hysteria-server.service"
 SYSCTL_FILE="/etc/sysctl.d/99-hysteria-performance.conf"
-SCRIPT_VERSION="1.8.2"
+SCRIPT_VERSION="1.8.3"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
 
@@ -1746,7 +1746,7 @@ set -e
 CONFIG_DIR="/etc/hysteria"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 CLIENT_CONFIG_FILE="${CONFIG_DIR}/client.yaml"
-SCRIPT_VERSION="1.8.2"
+SCRIPT_VERSION="1.8.3"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
 UPDATE_URL="https://raw.githubusercontent.com/Buds-2025/buds-hy2/main/buds"
@@ -6109,6 +6109,1000 @@ nodes_manage() (
     fi
 )
 
+ports_tool() {
+    python3 -I - "$CONFIG_DIR" "$(get_listen)" "$@" <<'PORTS_PY'
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CONFIG_DIR = Path(sys.argv[1])
+ETC_ROOT = CONFIG_DIR.parent
+PRIMARY_LISTEN = sys.argv[2].strip()
+ARGS = sys.argv[3:]
+OPEN_TAG = "buds-open-port"
+BLOCK_TAG = "buds-port-block"
+STATE_FILE = ETC_ROOT / "buds-hy2/port-rules.json"
+SSH_CONFIG = ETC_ROOT / "ssh/sshd_config"
+UFW_DEFAULT = ETC_ROOT / "default/ufw"
+IPT_V4 = ETC_ROOT / "iptables/rules.v4"
+IPT_V6 = ETC_ROOT / "iptables/rules.v6"
+IPT_INIT = ETC_ROOT / "init.d/iptables"
+IP6T_INIT = ETC_ROOT / "init.d/ip6tables"
+SYSCTL_RESERVED = Path("/proc/sys/net/ipv4/ip_local_reserved_ports")
+
+
+def find_bin(name):
+    extra = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    search_path = os.environ.get("PATH", "")
+    if os.name != "nt":
+        search_path = f"{search_path}:{extra}" if search_path else extra
+    found = shutil.which(name, path=search_path)
+    if found:
+        return [found]
+    if os.name == "nt":
+        for folder in search_path.split(os.pathsep):
+            if not folder:
+                continue
+            cand = Path(folder) / name
+            if cand.is_file():
+                bash = shutil.which("bash") or str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe")
+                return [bash, str(cand)]
+    return None
+
+
+def run(name, *args, check=False):
+    cmd = find_bin(name)
+    if not cmd:
+        return subprocess.CompletedProcess([name, *args], 127, "", f"{name}: not found")
+    env = {**os.environ, "LC_ALL": "C"}
+    if os.name != "nt":
+        env["PATH"] = env.get("PATH", "") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    return subprocess.run([*cmd, *args], check=check, universal_newlines=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=env)
+
+
+def parse_span(token):
+    m = re.fullmatch(r"([0-9]{1,5})(?:[-:]([0-9]{1,5}))?", token.strip())
+    if not m:
+        raise ValueError(f"无效端口或范围：{token}")
+    lo = int(m[1])
+    hi = int(m[2] or m[1])
+    if not (1 <= lo <= hi <= 65535):
+        raise ValueError(f"端口须在 1–65535 且起始不大于结束：{token}")
+    return lo, hi
+
+
+def fmt_span(span, sep="-"):
+    return str(span[0]) if span[0] == span[1] else f"{span[0]}{sep}{span[1]}"
+
+
+def overlaps(a, b):
+    return a[0] <= b[1] and b[0] <= a[1]
+
+
+def parse_port_specs(raw_items, default_proto="both"):
+    if default_proto not in ("both", "tcp", "udp"):
+        raise ValueError("协议须为 both、tcp 或 udp。")
+    specs = []
+    seen = set()
+    for raw in raw_items:
+        for part in re.split(r"[\s,]+", raw.strip()):
+            if not part:
+                continue
+            proto = default_proto
+            if "/" in part:
+                port_part, proto_part = part.rsplit("/", 1)
+                proto_part = proto_part.lower()
+                if proto_part in ("tcp", "udp", "both"):
+                    part, proto = port_part, proto_part
+                elif proto_part in ("tcp+udp", "all"):
+                    part, proto = port_part, "both"
+                else:
+                    raise ValueError(f"不支持的协议后缀：{part}（可用 /tcp、/udp 或 /both）")
+            span = parse_span(part)
+            protos = ("tcp", "udp") if proto == "both" else (proto,)
+            for p in protos:
+                key = (span, p)
+                if key not in seen:
+                    seen.add(key)
+                    specs.append(key)
+    if not specs:
+        raise ValueError("请至少输入一个有效端口或范围（如 8880、15440/udp 或 40000-40010）。")
+    return specs
+
+
+def detect_backend():
+    if find_bin("ufw"):
+        r = run("ufw", "status")
+        if r.returncode == 0 and "Status: active" in r.stdout:
+            return "ufw"
+    if find_bin("firewall-cmd"):
+        if run("firewall-cmd", "--state").returncode == 0:
+            return "firewalld"
+    if find_bin("iptables"):
+        if run("iptables", "-S", "INPUT").returncode == 0:
+            return "iptables"
+    if find_bin("nft"):
+        if run("nft", "list", "ruleset").returncode == 0:
+            return "nftables"
+    return "none"
+
+
+def persist_iptables():
+    if find_bin("netfilter-persistent"):
+        r = run("netfilter-persistent", "save")
+        if r.returncode == 0:
+            return "netfilter-persistent"
+    saved = []
+    if IPT_V4.parent.is_dir() and find_bin("iptables-save"):
+        r4 = run("iptables-save")
+        if r4.returncode == 0:
+            atomic_write(IPT_V4, r4.stdout)
+            saved.append(str(IPT_V4))
+        if find_bin("ip6tables-save"):
+            r6 = run("ip6tables-save")
+            if r6.returncode == 0:
+                atomic_write(IPT_V6, r6.stdout)
+                saved.append(str(IPT_V6))
+        if saved:
+            return "/etc/iptables/rules.v4+v6"
+    if IPT_INIT.is_file() and os.access(IPT_INIT, os.X_OK):
+        run(str(IPT_INIT), "save")
+        if IP6T_INIT.is_file() and os.access(IP6T_INIT, os.X_OK):
+            run(str(IP6T_INIT), "save")
+        return "/etc/init.d/iptables"
+    return "仅当前运行时生效（未检测到持久化服务）"
+
+
+def atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as f:
+        try:
+            f.write(content)
+            f.close()
+            os.chmod(f.name, 0o600)
+            os.replace(f.name, path)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
+
+
+def collect_listeners():
+    public_rows = {}
+    loopback_rows = []
+    all_open_ports = {"tcp": set(), "udp": set()}
+    raw = ""
+    if find_bin("ss"):
+        r = run("ss", "-H", "-tulnp")
+        if r.returncode == 0:
+            raw = r.stdout
+    if not raw and find_bin("netstat"):
+        r = run("netstat", "-tulnp")
+        if r.returncode == 0:
+            raw = r.stdout
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        proto = fields[0].lower()
+        if proto.startswith("tcp"):
+            base_proto = "tcp"
+            local = fields[3] if fields[1] in ("LISTEN", "UNCONN") else fields[3]
+            if fields[1] not in ("LISTEN", "0") and "LISTEN" not in line:
+                continue
+        elif proto.startswith("udp"):
+            base_proto = "udp"
+            local = fields[3] if fields[1] in ("UNCONN", "ESTAB") else fields[3]
+            if fields[1] == "ESTAB":
+                continue
+        else:
+            continue
+        # Handle netstat where State column for UDP may be absent
+        if ":" not in local and len(fields) >= 4 and ":" in fields[3]:
+            local = fields[3]
+        elif ":" not in local and len(fields) >= 5 and ":" in fields[4]:
+            local = fields[4]
+        if ":" not in local:
+            continue
+        addr, port_s = local.rsplit(":", 1)
+        if not port_s.isdigit():
+            continue
+        port = int(port_s)
+        addr_clean = addr.split("%", 1)[0].strip("[]")
+        procs = sorted(set(re.findall(r'\("([^"]+)"', line)))
+        if not procs:
+            m_np = re.search(r"\b[0-9]+/([A-Za-z0-9_.-]+)", line)
+            if m_np:
+                procs = [m_np[1]]
+        owner = "/".join(procs) or "未知进程"
+        all_open_ports[base_proto].add(port)
+        is_loop = (addr_clean.startswith("127.") or addr_clean == "::1")
+        if is_loop:
+            loopback_rows.append((port, base_proto, addr_clean, owner))
+        else:
+            entry = public_rows.setdefault(port, {"protos": set(), "owners": set()})
+            entry["protos"].add(base_proto)
+            entry["owners"].add(owner)
+    return public_rows, loopback_rows, all_open_ports
+
+
+def hy2_managed_nodes():
+    items = []
+    if (CONFIG_DIR / "config.yaml").is_file() and PRIMARY_LISTEN:
+        for part in PRIMARY_LISTEN.split(","):
+            part = part.strip()
+            if part:
+                try:
+                    items.append(("main", parse_span(part)))
+                except ValueError:
+                    pass
+    nodes_root = CONFIG_DIR / "nodes"
+    if nodes_root.is_dir() and not nodes_root.is_symlink():
+        for d in sorted(nodes_root.iterdir()):
+            nj = d / "node.json"
+            if d.is_dir() and not d.is_symlink() and nj.is_file():
+                try:
+                    data = json.loads(nj.read_text(encoding="utf-8"))
+                    items.append((data["name"], parse_span(str(data["ports"]))))
+                except Exception:
+                    pass
+    return items
+
+
+def ssh_protected_ports(public_rows):
+    ports = {p for p, info in public_rows.items() if "tcp" in info["protos"] and "sshd" in info["owners"]}
+    if SSH_CONFIG.is_file():
+        try:
+            for line in SSH_CONFIG.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.split("#", 1)[0].strip()
+                m = re.match(r"^Port\s+([0-9]{1,5})$", line, re.I)
+                if m:
+                    ports.add(int(m[1]))
+        except OSError:
+            pass
+    if not ports:
+        ports.add(22)
+    return sorted(ports)
+
+
+def parse_iptables_rules():
+    rules = []
+    policies = {"v4": "ACCEPT", "v6": "ACCEPT"}
+    for fam, cmd in (("v4", "iptables"), ("v6", "ip6tables")):
+        if not find_bin(cmd):
+            continue
+        r = run(cmd, "-S", "INPUT")
+        if r.returncode != 0:
+            continue
+        for line in r.stdout.splitlines():
+            mp = re.match(r"^-P INPUT (\S+)", line)
+            if mp:
+                policies[fam] = mp[1]
+                continue
+            if not line.startswith("-A INPUT "):
+                continue
+            pm = re.search(r" -p (tcp|udp)\b", line)
+            dm = re.search(r" --dports? ([0-9:,]+)\b", line)
+            jm = re.search(r" -j (ACCEPT|DROP|REJECT)\b", line)
+            if not (pm and dm and jm) or "! --dport" in line:
+                continue
+            cm = re.search(r' --comment (?:"([^"]+)"|(\S+))', line)
+            comment = (cm[1] or cm[2]) if cm else ""
+            action = "ALLOW" if jm[1] == "ACCEPT" else "DROP"
+            for tok in dm[1].split(","):
+                a, sep, b = tok.partition(":")
+                span = (int(a or 1), int(b or 65535)) if sep else (int(a), int(a))
+                rules.append({"span": span, "proto": pm[1], "action": action, "fam": fam, "tag": comment})
+    return rules, policies
+
+
+def parse_ufw_rules():
+    rules = []
+    r = run("ufw", "status")
+    default_in = "deny"
+    rv = run("ufw", "status", "verbose")
+    if rv.returncode == 0:
+        m = re.search(r"Default:\s*(\S+)\s*\(incoming\)", rv.stdout, re.I)
+        if m:
+            default_in = m[1].lower()
+    if r.returncode != 0:
+        return rules, default_in
+    for line in r.stdout.splitlines():
+        if not re.search(r"\b(ALLOW|DENY|REJECT)\b", line):
+            continue
+        comment = ""
+        if "#" in line:
+            line, comment = line.split("#", 1)
+            comment = comment.strip()
+        is_v6 = "(v6)" in line
+        clean = line.replace("(v6)", " ").strip()
+        parts = clean.split()
+        if len(parts) < 2:
+            continue
+        m = re.match(r"^([0-9]{1,5}(?::[0-9]{1,5})?)/(tcp|udp)$", parts[0])
+        if not m:
+            continue
+        act = "ALLOW" if "ALLOW" in parts[1] else "DROP"
+        span = parse_span(m[1])
+        rules.append({"span": span, "proto": m[2], "action": act, "fam": "v6" if is_v6 else "v4", "tag": comment})
+    return rules, default_in
+
+
+def parse_firewalld_rules():
+    rules = []
+    zone = run("firewall-cmd", "--get-default-zone").stdout.strip() or "public"
+    target = run("firewall-cmd", f"--zone={zone}", "--get-target").stdout.strip() or "default"
+    ports_out = run("firewall-cmd", f"--zone={zone}", "--list-ports").stdout.split()
+    for item in ports_out:
+        m = re.match(r"^([0-9]{1,5}(?:-[0-9]{1,5})?)/(tcp|udp)$", item)
+        if m:
+            rules.append({"span": parse_span(m[1]), "proto": m[2], "action": "ALLOW", "fam": "v4+v6", "tag": zone})
+    rich_out = run("firewall-cmd", f"--zone={zone}", "--list-rich-rules").stdout.splitlines()
+    for line in rich_out:
+        mp = re.search(r'port port="([0-9-]+)" protocol="(tcp|udp)"', line)
+        if mp and ("drop" in line or "reject" in line):
+            rules.append({"span": parse_span(mp[1]), "proto": mp[2], "action": "DROP", "fam": "v4+v6", "tag": BLOCK_TAG})
+    return rules, zone, target
+
+
+def inspect_nat_redirects(all_open_ports, hy2_nodes):
+    entries = []
+    if find_bin("nft"):
+        r = run("nft", "-j", "list", "ruleset")
+        if r.returncode == 0 and r.stdout.strip():
+            try:
+                data = json.loads(r.stdout).get("nftables", [])
+            except ValueError:
+                data = []
+            for item in data:
+                rule = item.get("rule", {})
+                exprs = rule.get("expr", [])
+                to_port = None
+                for e in exprs:
+                    for key in ("redirect", "dnat"):
+                        if key in e and isinstance(e[key], dict):
+                            p = e[key].get("port")
+                            if isinstance(p, int):
+                                to_port = p
+                if to_port is None and not any("redirect" in e or "dnat" in e for e in exprs):
+                    continue
+                for e in exprs:
+                    m = e.get("match", {})
+                    lp = m.get("left", {}).get("payload", {})
+                    if m.get("op") in ("==", "in") and lp.get("field") == "dport" and lp.get("protocol") in ("udp", "tcp"):
+                        proto = lp["protocol"]
+                        val = m.get("right")
+                        spans = []
+                        if isinstance(val, int):
+                            spans.append((val, val))
+                        elif isinstance(val, dict) and "range" in val and len(val["range"]) == 2:
+                            spans.append((int(val["range"][0]), int(val["range"][1])))
+                        for sp in spans:
+                            tbl = rule.get("table", "")
+                            alive = (to_port in all_open_ports[proto]) if to_port else True
+                            entries.append({
+                                "fam": rule.get("family", "inet"), "proto": proto, "span": sp,
+                                "to_port": to_port, "source": f"nft:{tbl}", "alive": alive, "raw": None,
+                            })
+    for fam, save_cmd, cli_cmd in (("v4", "iptables-save", "iptables"), ("v6", "ip6tables-save", "ip6tables")):
+        if not find_bin(save_cmd):
+            continue
+        r = run(save_cmd, "-t", "nat")
+        if r.returncode != 0:
+            continue
+        for line in r.stdout.splitlines():
+            if not line.startswith("-A PREROUTING "):
+                continue
+            pm = re.search(r" -p (udp|tcp)\b", line)
+            dm = re.search(r" --dports? ([0-9:]+)\b", line)
+            tm = re.search(r" -j (DNAT|REDIRECT)\b.*?(?:--to-destination :([0-9]+)|--to-ports ([0-9]+))", line)
+            if not (pm and dm and tm) or "! --dport" in line:
+                continue
+            proto = pm[1]
+            span = parse_span(dm[1])
+            to_port = int(tm[2] or tm[3])
+            is_hy2 = any(overlaps(span, hspan) and to_port == hspan[0] for _, hspan in hy2_nodes)
+            alive = (to_port in all_open_ports[proto]) or is_hy2
+            del_args = line.replace("-A PREROUTING ", "", 1).split()
+            entries.append({
+                "fam": fam, "proto": proto, "span": span, "to_port": to_port,
+                "source": f"{cli_cmd}:nat", "alive": alive, "raw": (cli_cmd, del_args),
+            })
+    return entries
+
+
+def merge_rule_views(rules):
+    grouped = {}
+    for r in rules:
+        key = (r["span"], r["proto"], r["action"], r["tag"])
+        item = grouped.setdefault(key, {"span": r["span"], "proto": r["proto"], "action": r["action"], "tag": r["tag"], "fams": set()})
+        if r["fam"] == "v4+v6":
+            item["fams"].update(("v4", "v6"))
+        else:
+            item["fams"].add(r["fam"])
+    out = []
+    for k in sorted(grouped, key=lambda x: (x[0][0], x[0][1], x[1], x[2])):
+        it = grouped[k]
+        fam_str = "IPv4+IPv6" if {"v4", "v6"} <= it["fams"] else ("IPv6" if "v6" in it["fams"] else "IPv4")
+        tag = it["tag"]
+        if tag == OPEN_TAG:
+            owner_desc = "端口管理 (放行)"
+        elif tag == BLOCK_TAG:
+            owner_desc = "端口管理 (封禁)"
+        elif tag.startswith("buds-hy2"):
+            owner_desc = f"HY2 节点 ({tag})"
+        elif tag:
+            owner_desc = tag
+        else:
+            owner_desc = "系统/管理员规则"
+        out.append((it["span"], it["proto"], it["action"], fam_str, owner_desc, tag))
+    return out
+
+
+def is_port_blocked(port, proto, backend, rules, default_allow):
+    for r in rules:
+        if r["proto"] == proto and r["span"][0] <= port <= r["span"][1]:
+            return r["action"] == "DROP"
+    return not default_allow
+
+
+def cmd_list():
+    backend = detect_backend()
+    public_rows, loopback_rows, all_open_ports = collect_listeners()
+    hy2_nodes = hy2_managed_nodes()
+    ssh_ports = ssh_protected_ports(public_rows)
+
+    rules = []
+    default_allow = True
+    if backend == "ufw":
+        rules, def_in = parse_ufw_rules()
+        default_allow = (def_in == "allow")
+        backend_desc = f"UFW (已启用 · 入站默认策略: {def_in.upper()} · 自动持久化)"
+    elif backend == "firewalld":
+        rules, zone, target = parse_firewalld_rules()
+        default_allow = (target.upper() == "ACCEPT")
+        backend_desc = f"firewalld (默认区域: {zone} · 策略: {target} · runtime+permanent)"
+    elif backend == "iptables":
+        rules, pol = parse_iptables_rules()
+        default_allow = (pol["v4"] == "ACCEPT")
+        persist_mode = "netfilter-persistent" if find_bin("netfilter-persistent") else (
+            "/etc/iptables/rules.v4" if IPT_V4.parent.is_dir() else (
+                "/etc/init.d/iptables" if IPT_INIT.is_file() else "仅运行时"))
+        backend_desc = f"iptables/ip6tables (IPv4 默认: {pol['v4']} · IPv6 默认: {pol['v6']} · 持久化: {persist_mode})"
+    elif backend == "nftables":
+        backend_desc = "nftables 原生规则集"
+    else:
+        backend_desc = "未检测到受管主机防火墙（端口可达性取决于容器映射与云安全组）"
+
+    print(f"\n▌ 主机防火墙与开放端口总览\n  防火墙后端：{backend_desc}")
+
+    merged = merge_rule_views(rules)
+    print("\n  [1] 显式防火墙端口规则（放行 / 封禁）")
+    if not merged:
+        print("      （当前无显式单端口规则，入站按默认策略执行）")
+    else:
+        print(f"      {'端口/范围':<14}  {'协议':<5}  {'动作':<10}  {'地址族':<10}  {'监听状态':<14}  规则归属")
+        for span, proto, action, fam_str, owner_desc, _ in merged:
+            active_procs = set()
+            for p, info in public_rows.items():
+                if span[0] <= p <= span[1] and proto in info["protos"]:
+                    active_procs.update(info["owners"])
+            listen_str = ",".join(sorted(active_procs)) if active_procs else "待监听"
+            act_str = "✔ ALLOW" if action == "ALLOW" else "✖ DROP"
+            print(f"      {fmt_span(span):<14}  {proto.upper():<5}  {act_str:<9}  {fam_str:<10}  {listen_str:<14}  {owner_desc}")
+
+    print("\n  [2] 本机公网监听端口与实际可达状态")
+    if not public_rows:
+        print("      （未检测到绑定在 0.0.0.0 / :: 的公网监听套接字）")
+    else:
+        print(f"      {'端口':<8}  {'协议':<8}  {'进程':<16}  {'状态与备注'}")
+        for port in sorted(public_rows):
+            info = public_rows[port]
+            protos = sorted(info["protos"])
+            proto_label = "+".join(p.upper() for p in protos)
+            owner = ",".join(sorted(info["owners"]))
+            blocked = [p.upper() for p in protos if is_port_blocked(port, p, backend, rules, default_allow)]
+            notes = []
+            if port in ssh_ports and "tcp" in protos:
+                notes.append("SSH 防失联保护")
+            for n_name, n_span in hy2_nodes:
+                if n_span[0] == port and "udp" in protos:
+                    hop = f"，跳跃范围 {fmt_span(n_span)}" if n_span[1] > n_span[0] else ""
+                    notes.append(f"HY2 节点 [{n_name}]{hop}")
+            if len(blocked) == len(protos):
+                state = "✖ 防火墙已封禁"
+            elif blocked:
+                state = f"⚠ 部分封禁 ({','.join(blocked)} 已拦截)"
+            else:
+                state = "✔ 公网开放"
+            extra = f"（{'；'.join(notes)}）" if notes else ""
+            print(f"      {port:<8}  {proto_label:<8}  {owner:<16}  {state}{extra}")
+
+    if loopback_rows:
+        summary = "、".join(f"{p}/{pr}({ow})" for p, pr, _, ow in sorted(set(loopback_rows))[:8])
+        more = f" 等共 {len(set(loopback_rows))} 项" if len(set(loopback_rows)) > 8 else ""
+        print(f"\n  [附] 仅本机回环监听（外部不可直连）：{summary}{more}")
+
+    redirects = inspect_nat_redirects(all_open_ports, hy2_nodes)
+    if redirects:
+        print("\n  [3] NAT 端口转发 / PREROUTING 重定向巡检")
+        seen_red = set()
+        for r in redirects:
+            key = (r["fam"], r["proto"], r["span"], r["to_port"], r["source"])
+            if key in seen_red:
+                continue
+            seen_red.add(key)
+            to_str = f":{r['to_port']}" if r["to_port"] else "本地基准端口"
+            if r["alive"]:
+                st = "✔ 正常生效"
+            else:
+                st = f"⚠ 残留死规则（目标 {to_str} 无监听进程，会劫持该段流量！可用 buds hy2 ports clean-dnat 清理）"
+            print(f"      {r['fam']} {r['proto'].upper()} {fmt_span(r['span'])} -> {to_str} ({r['source']}) · {st}")
+    print("  说明：云厂商控制台安全组（若有）独立于主机系统防火墙，请确保云端安全组同步放行。")
+
+
+def ufw_ipv6_enabled():
+    if UFW_DEFAULT.is_file():
+        txt = UFW_DEFAULT.read_text(encoding="utf-8", errors="ignore")
+        return bool(re.search(r"^[ \t]*IPV6=[\"']?yes", txt, re.M | re.I))
+    return False
+
+
+def delete_ufw_matching(span, proto, only_tag=None):
+    colon_spec = fmt_span(span, ":")
+    target_tok = f"{colon_spec}/{proto}"
+    r = run("ufw", "status", "numbered")
+    if r.returncode != 0:
+        return
+    nums = []
+    for line in r.stdout.splitlines():
+        m = re.match(r"^\[\s*([0-9]+)\]\s+(.*)$", line)
+        if not m:
+            continue
+        num, rest = int(m[1]), m[2]
+        comment = rest.split("#", 1)[1].strip() if "#" in rest else ""
+        if only_tag and comment != only_tag:
+            continue
+        head = rest.split("#", 1)[0].replace("(v6)", " ").split()
+        if head and head[0] == target_tok:
+            nums.append(num)
+    for num in sorted(nums, reverse=True):
+        run("ufw", "--force", "delete", str(num))
+
+
+def delete_iptables_matching(cmd, table, chain, proto, colon_spec, tags=None):
+    r = run(cmd, "-t", table, "-S", chain)
+    if r.returncode != 0:
+        return 0
+    removed = 0
+    for line in r.stdout.splitlines():
+        if not line.startswith(f"-A {chain} "):
+            continue
+        if f" -p {proto} " not in line:
+            continue
+        dm = re.search(r" --dports? ([0-9:]+)\b", line)
+        if not dm or dm[1] != colon_spec:
+            continue
+        cm = re.search(r' --comment (?:"([^"]+)"|(\S+))', line)
+        comment = (cm[1] or cm[2]) if cm else ""
+        if tags is not None and comment not in tags:
+            continue
+        del_args = line.replace(f"-A {chain} ", "", 1).split()
+        if run(cmd, "-t", table, "-D", chain, *del_args).returncode == 0:
+            removed += 1
+    return removed
+
+
+def cmd_open(raw_items, proto):
+    specs = parse_port_specs(raw_items, proto)
+    backend = detect_backend()
+    if backend in ("none", "nftables") and not find_bin("iptables"):
+        raise ValueError("当前环境未检测到可管理的 UFW / firewalld / iptables 防火墙。")
+    hy2_nodes = hy2_managed_nodes()
+    for span, p in specs:
+        if p == "udp":
+            for n_name, n_span in hy2_nodes:
+                if n_span[1] > n_span[0] and overlaps(span, (n_span[0] + 1, n_span[1])):
+                    print(f"⚠ 提示：UDP {fmt_span(span)} 与 HY2 节点 [{n_name}] 的跳跃重定向段 ({n_span[0]+1}-{n_span[1]}) 重叠，外部 UDP 包可能被转发至 :{n_span[0]}。", file=sys.stderr)
+
+    persist_note = ""
+    if backend == "ufw":
+        fams = ["0.0.0.0/0"] + (["::/0"] if ufw_ipv6_enabled() else [])
+        for span, p in specs:
+            delete_ufw_matching(span, p, only_tag=BLOCK_TAG)
+            colon_spec = fmt_span(span, ":")
+            for src in fams:
+                run("ufw", "allow", "in", "proto", p, "from", src, "to", "any", "port", colon_spec, "comment", OPEN_TAG, check=True)
+        persist_note = "UFW 规则已即时生效并持久化"
+    elif backend == "firewalld":
+        zone = run("firewall-cmd", "--get-default-zone").stdout.strip() or "public"
+        for span, p in specs:
+            dash_spec = fmt_span(span, "-")
+            rich = f'rule port port="{dash_spec}" protocol="{p}" drop'
+            for extra in ([], ["--permanent"]):
+                run("firewall-cmd", f"--zone={zone}", *extra, f"--remove-rich-rule={rich}")
+                run("firewall-cmd", f"--zone={zone}", *extra, f"--add-port={dash_spec}/{p}", check=True)
+        persist_note = f"firewalld ({zone}) 已在运行时与永久配置同步生效"
+    else:
+        cmds = ["iptables"] + (["ip6tables"] if find_bin("ip6tables") else [])
+        for span, p in specs:
+            colon_spec = fmt_span(span, ":")
+            for cmd in cmds:
+                delete_iptables_matching(cmd, "filter", "INPUT", p, colon_spec, tags={BLOCK_TAG})
+                check_args = ["-p", p, "--dport", colon_spec, "-m", "comment", "--comment", OPEN_TAG, "-j", "ACCEPT"]
+                if run(cmd, "-C", "INPUT", *check_args).returncode != 0:
+                    run(cmd, "-I", "INPUT", "1", *check_args, check=True)
+                if p == "udp" and run(cmd, "-t", "nat", "-S", "PREROUTING").returncode == 0:
+                    if run(cmd, "-t", "nat", "-C", "PREROUTING", *check_args).returncode != 0:
+                        run(cmd, "-t", "nat", "-I", "PREROUTING", "1", *check_args)
+        persist_note = persist_iptables()
+
+    summary = "、".join(f"{fmt_span(s)}/{p.upper()}" for s, p in specs)
+    print(f"✔ 已开放端口：{summary}（{persist_note}）。")
+
+
+def cmd_close(raw_items, proto, assume_yes=False):
+    specs = parse_port_specs(raw_items, proto)
+    backend = detect_backend()
+    if backend in ("none", "nftables") and not find_bin("iptables"):
+        raise ValueError("当前环境未检测到可管理的 UFW / firewalld / iptables 防火墙。")
+    public_rows, _, _ = collect_listeners()
+    ssh_ports = ssh_protected_ports(public_rows)
+    hy2_nodes = hy2_managed_nodes()
+
+    for span, p in specs:
+        if p == "tcp":
+            for sp in ssh_ports:
+                if span[0] <= sp <= span[1]:
+                    raise ValueError(f"安全拦截：拒绝关闭当前 SSH 远程管理端口 {sp}/TCP，防止服务器失联锁死！")
+        if p == "udp":
+            for n_name, n_span in hy2_nodes:
+                if overlaps(span, n_span):
+                    raise ValueError(f"安全拦截：UDP {fmt_span(span)} 与托管 HY2 节点 [{n_name}] ({fmt_span(n_span)}) 重叠，请在 A 区管理节点。")
+        if p == "tcp" and not assume_yes:
+            for wp in (80, 443):
+                if span[0] <= wp <= span[1] and wp in public_rows and "tcp" in public_rows[wp]["protos"]:
+                    owners = ",".join(sorted(public_rows[wp]["owners"]))
+                    raise ValueError(f"共存保护：端口 {wp}/TCP 正由网站服务 ({owners}) 监听，如确认外部封禁请加 --yes。")
+
+    persist_note = ""
+    if backend == "ufw":
+        _, def_in = parse_ufw_rules()
+        fams = ["0.0.0.0/0"] + (["::/0"] if ufw_ipv6_enabled() else [])
+        for span, p in specs:
+            delete_ufw_matching(span, p, only_tag=None)
+            if def_in == "allow":
+                colon_spec = fmt_span(span, ":")
+                for src in fams:
+                    run("ufw", "deny", "in", "proto", p, "from", src, "to", "any", "port", colon_spec, "comment", BLOCK_TAG, check=True)
+        persist_note = "UFW 规则已更新并持久化"
+    elif backend == "firewalld":
+        _, zone, target = parse_firewalld_rules()
+        for span, p in specs:
+            dash_spec = fmt_span(span, "-")
+            rich = f'rule port port="{dash_spec}" protocol="{p}" drop'
+            for extra in ([], ["--permanent"]):
+                run("firewall-cmd", f"--zone={zone}", *extra, f"--remove-port={dash_spec}/{p}")
+                if target.upper() == "ACCEPT":
+                    run("firewall-cmd", f"--zone={zone}", *extra, f"--add-rich-rule={rich}", check=True)
+        persist_note = f"firewalld ({zone}) 已更新并持久化"
+    else:
+        _, pol = parse_iptables_rules()
+        cmds = ["iptables"] + (["ip6tables"] if find_bin("ip6tables") else [])
+        for span, p in specs:
+            colon_spec = fmt_span(span, ":")
+            for cmd in cmds:
+                fam = "v6" if cmd == "ip6tables" else "v4"
+                delete_iptables_matching(cmd, "filter", "INPUT", p, colon_spec, tags={OPEN_TAG, ""})
+                delete_iptables_matching(cmd, "nat", "PREROUTING", p, colon_spec, tags={OPEN_TAG})
+                if pol.get(fam, "ACCEPT") == "ACCEPT":
+                    delete_iptables_matching(cmd, "filter", "INPUT", p, colon_spec, tags={BLOCK_TAG})
+                    stateful = ["!", "-i", "lo", "-p", p, "--dport", colon_spec,
+                                "-m", "conntrack", "--ctstate", "NEW",
+                                "-m", "comment", "--comment", BLOCK_TAG, "-j", "DROP"]
+                    if run(cmd, "-I", "INPUT", "1", *stateful).returncode != 0:
+                        fallback = ["!", "-i", "lo", "-p", p, "--dport", colon_spec,
+                                    "-m", "comment", "--comment", BLOCK_TAG, "-j", "DROP"]
+                        run(cmd, "-I", "INPUT", "1", *fallback, check=True)
+        persist_note = persist_iptables()
+
+    summary = "、".join(f"{fmt_span(s)}/{p.upper()}" for s, p in specs)
+    print(f"✔ 已关闭外部端口访问：{summary}（本机 127.0.0.1 回环与已建立出站回包不受影响 · {persist_note}）。")
+
+
+def cmd_check(raw_items):
+    ports_to_check = []
+    for raw in raw_items:
+        for tok in re.split(r"[\s,]+", raw.strip()):
+            if not tok:
+                continue
+            tok = tok.split("/", 1)[0]
+            lo, hi = parse_span(tok)
+            if hi - lo > 32:
+                ports_to_check.extend([lo, hi])
+            else:
+                ports_to_check.extend(range(lo, hi + 1))
+    if not ports_to_check:
+        raise ValueError("请输入要诊断的端口号（如 buds hy2 ports check 8880 54987）。")
+
+    backend = detect_backend()
+    public_rows, loopback_rows, all_open_ports = collect_listeners()
+    hy2_nodes = hy2_managed_nodes()
+    redirects = inspect_nat_redirects(all_open_ports, hy2_nodes)
+    rules, default_allow = [], True
+    if backend == "ufw":
+        rules, def_in = parse_ufw_rules()
+        default_allow = (def_in == "allow")
+    elif backend == "firewalld":
+        rules, _, target = parse_firewalld_rules()
+        default_allow = (target.upper() == "ACCEPT")
+    elif backend == "iptables":
+        rules, pol = parse_iptables_rules()
+        default_allow = (pol["v4"] == "ACCEPT")
+
+    reserved_spans = []
+    if SYSCTL_RESERVED.is_file():
+        for part in SYSCTL_RESERVED.read_text(encoding="utf-8", errors="ignore").strip().split(","):
+            if part.strip():
+                try:
+                    reserved_spans.append(parse_span(part.strip()))
+                except ValueError:
+                    pass
+
+    print("\n▌ 端口占用、防火墙与转发劫持诊断")
+    for port in dict.fromkeys(ports_to_check):
+        pub = public_rows.get(port)
+        loops = [(pr, ow) for p, pr, _, ow in loopback_rows if p == port]
+        listen_parts = []
+        if pub:
+            listen_parts.append(f"公网 {'+'.join(sorted(x.upper() for x in pub['protos']))} ({','.join(sorted(pub['owners']))})")
+        if loops:
+            listen_parts.append("回环 " + ",".join(f"{pr.upper()}:{ow}" for pr, ow in sorted(set(loops))))
+        listen_desc = "；".join(listen_parts) or "空闲（无进程监听）"
+        tcp_st = "封禁" if is_port_blocked(port, "tcp", backend, rules, default_allow) else "放行"
+        udp_st = "封禁" if is_port_blocked(port, "udp", backend, rules, default_allow) else "放行"
+        hijacks = [r for r in redirects if r["span"][0] <= port <= r["span"][1]]
+        hj_desc = "无"
+        if hijacks:
+            hj_desc = "；".join(
+                f"{r['fam']} {r['proto'].upper()} -> :{r['to_port']} ({'正常' if r['alive'] else '⚠死端口劫持'})"
+                for r in hijacks
+            )
+        res_note = " · 已列入内核源端口保留" if any(s[0] <= port <= s[1] for s in reserved_spans) else ""
+        print(f"  端口 {port:<5} │ 监听: {listen_desc} │ 防火墙: TCP {tcp_st} / UDP {udp_st} │ PREROUTING转发: {hj_desc}{res_note}")
+
+
+def cmd_clean_dnat(assume_yes=False):
+    _, _, all_open_ports = collect_listeners()
+    hy2_nodes = hy2_managed_nodes()
+    redirects = inspect_nat_redirects(all_open_ports, hy2_nodes)
+    orphans = [r for r in redirects if not r["alive"] and r["raw"] is not None]
+    if not orphans:
+        print("✔ 未检测到指向无监听死端口的残留 iptables/ip6tables PREROUTING 转发规则。")
+        return
+    print("检测到以下指向无监听死端口的残留 PREROUTING 转发规则：")
+    for r in orphans:
+        print(f"  - {r['fam']} {r['proto'].upper()} {fmt_span(r['span'])} -> :{r['to_port']} ({r['source']})")
+    if not assume_yes:
+        raise ValueError("请确认以上规则对应的旧服务已停用，附加 --yes 执行清理（或在 C 区第 4 项确认清理）。")
+    removed = 0
+    for r in orphans:
+        cli_cmd, del_args = r["raw"]
+        while run(cli_cmd, "-t", "nat", "-D", "PREROUTING", *del_args).returncode == 0:
+            removed += 1
+    persist_note = persist_iptables()
+    print(f"✔ 已清理 {removed} 条残留 PREROUTING 转发规则（{persist_note}）。")
+
+
+def cmd_reset(assume_yes=False):
+    if not assume_yes:
+        raise ValueError("清空全部由端口管理器添加的放行/封禁规则须附加 --yes。")
+    backend = detect_backend()
+    removed = 0
+    if backend == "ufw":
+        r = run("ufw", "status", "numbered")
+        nums = []
+        for line in r.stdout.splitlines():
+            m = re.match(r"^\[\s*([0-9]+)\]\s+.*#\s*(buds-open-port|buds-port-block)\s*$", line)
+            if m:
+                nums.append(int(m[1]))
+        for num in sorted(nums, reverse=True):
+            if run("ufw", "--force", "delete", str(num)).returncode == 0:
+                removed += 1
+        persist_note = "UFW 已同步持久化"
+    elif backend == "firewalld":
+        zone = run("firewall-cmd", "--get-default-zone").stdout.strip() or "public"
+        for line in run("firewall-cmd", f"--zone={zone}", "--list-rich-rules").stdout.splitlines():
+            if "port port=" in line and "drop" in line:
+                for extra in ([], ["--permanent"]):
+                    run("firewall-cmd", f"--zone={zone}", *extra, f"--remove-rich-rule={line}")
+                removed += 1
+        persist_note = f"firewalld ({zone}) 已同步"
+    else:
+        for cmd in ("iptables", "ip6tables"):
+            if not find_bin(cmd):
+                continue
+            for table, chain in (("filter", "INPUT"), ("nat", "PREROUTING")):
+                r = run(cmd, "-t", table, "-S", chain)
+                if r.returncode != 0:
+                    continue
+                for line in r.stdout.splitlines():
+                    if not line.startswith(f"-A {chain} "):
+                        continue
+                    if f"--comment {OPEN_TAG}" in line or f'--comment "{OPEN_TAG}"' in line or \
+                       f"--comment {BLOCK_TAG}" in line or f'--comment "{BLOCK_TAG}"' in line:
+                        del_args = line.replace(f"-A {chain} ", "", 1).split()
+                        if run(cmd, "-t", table, "-D", chain, *del_args).returncode == 0:
+                            removed += 1
+        persist_note = persist_iptables()
+    if STATE_FILE.is_file():
+        STATE_FILE.unlink()
+    print(f"✔ 已移除 {removed} 条由端口管理器创建的自定义端口规则（HY2 节点与系统原有规则保持不变 · {persist_note}）。")
+
+
+def main():
+    os.umask(0o077)
+    action = ARGS[0] if ARGS else "list"
+    rest = ARGS[1:]
+    if action in ("list", "status", "show"):
+        if rest:
+            raise ValueError("用法：buds hy2 ports list")
+        cmd_list()
+        return
+    if action in ("open", "close"):
+        proto = "both"
+        assume_yes = False
+        items = []
+        i = 0
+        while i < len(rest):
+            arg = rest[i]
+            if arg in ("--proto", "-p") and i + 1 < len(rest):
+                proto = rest[i + 1].lower()
+                i += 2
+            elif arg.startswith("--proto="):
+                proto = arg.split("=", 1)[1].lower()
+                i += 1
+            elif arg in ("--tcp",):
+                proto = "tcp"; i += 1
+            elif arg in ("--udp",):
+                proto = "udp"; i += 1
+            elif arg in ("--both",):
+                proto = "both"; i += 1
+            elif arg in ("--yes", "-y"):
+                assume_yes = True; i += 1
+            elif arg.startswith("-"):
+                raise ValueError(f"未知选项：{arg}")
+            else:
+                items.append(arg); i += 1
+        if proto in ("tcp+udp", "all"):
+            proto = "both"
+        if action == "open":
+            cmd_open(items, proto)
+        else:
+            cmd_close(items, proto, assume_yes=assume_yes)
+        return
+    if action == "check":
+        cmd_check(rest)
+        return
+    if action == "clean-dnat":
+        assume_yes = any(a in ("--yes", "-y") for a in rest)
+        if any(a not in ("--yes", "-y") for a in rest):
+            raise ValueError("用法：buds hy2 ports clean-dnat [--yes]")
+        cmd_clean_dnat(assume_yes=assume_yes)
+        return
+    if action == "reset":
+        assume_yes = any(a in ("--yes", "-y") for a in rest)
+        if any(a not in ("--yes", "-y") for a in rest):
+            raise ValueError("用法：buds hy2 ports reset [--yes]")
+        cmd_reset(assume_yes=assume_yes)
+        return
+    raise ValueError(
+        "用法：buds hy2 ports {list | open <端口...> [--proto both|tcp|udp] | close <端口...> [--proto both|tcp|udp] [--yes] | check <端口...> | clean-dnat [--yes] | reset [--yes]}"
+    )
+
+
+try:
+    main()
+except ValueError as err:
+    sys.exit(str(err))
+except subprocess.CalledProcessError as err:
+    sys.exit((err.stderr or err.stdout or "防火墙命令执行失败。").strip())
+except subprocess.TimeoutExpired:
+    sys.exit("防火墙命令执行超时。")
+PORTS_PY
+}
+
+ports_manage() (
+    local action=${1:-list}
+    command -v python3 >/dev/null 2>&1 || { echo "端口管理需要系统安装 python3。" >&2; return 1; }
+    if [[ "$action" != list && "$action" != status && "$action" != show && "$action" != check ]] && command -v flock >/dev/null 2>&1; then
+        exec 7>/run/buds-hy2-ports.lock && flock -x 7 || return 1
+    fi
+    ports_tool "$@"
+)
+
+ports_options() {
+    panel_choices "$C_GREEN" "$1" '查看已开放端口' '一键开放端口' '一键关闭端口' \
+        '清理残留转发规则' '检测端口占用劫持' '清空托管开放规则'
+}
+
+ports_pick_proto() {
+    local raw_ports=$1 p_choice
+    if [[ "$raw_ports" == */* ]]; then
+        echo "both"
+        return 0
+    fi
+    read -rp '选择协议 [1. TCP+UDP (默认)  2. 仅 TCP  3. 仅 UDP]：' p_choice || return 1
+    case "${p_choice:-1}" in
+        1|both|all) echo "both" ;;
+        2|tcp|TCP) echo "tcp" ;;
+        3|udp|UDP) echo "udp" ;;
+        *) echo "请输入 1、2 或 3。" >&2; return 1 ;;
+    esac
+}
+
+ports_menu() {
+    local choice raw_ports proto confirm
+    while true; do
+        panel_clear
+        panel_section "$C_GREEN" 'C 端口与防火墙管理'
+        echo '自动适配 UFW / firewalld / iptables+ip6tables 并持久化，内置防 SSH 失联与残留转发巡检。'
+        ports_options "$(panel_width)"
+        echo '  0. 返回首页'
+        read -rp 'C 区操作编号（0–6）：' choice || return 0
+        case "$choice" in
+            1) ports_manage list || true ;;
+            2)
+                echo '支持单端口、多个端口或连续范围，如：17456 8880 15440 40000-40010（也可直接带 /tcp 或 /udp）'
+                read -rp '输入要开放的端口或范围（回车取消）：' raw_ports || return 0
+                if [[ -z "${raw_ports// /}" ]]; then continue; fi
+                if proto=$(ports_pick_proto "$raw_ports"); then
+                    ports_manage open "$raw_ports" --proto "$proto" || echo '开放端口未完成，请核对上方提示。'
+                fi ;;
+            3)
+                echo '关闭外部对指定端口的入站访问（自动保护当前 SSH 端口、HY2 节点端口及本机 127.0.0.1 回环通信）'
+                read -rp '输入要关闭的端口或范围（回车取消）：' raw_ports || return 0
+                if [[ -z "${raw_ports// /}" ]]; then continue; fi
+                if proto=$(ports_pick_proto "$raw_ports"); then
+                    read -rp "确认关闭外部访问 [${raw_ports}] (${proto^^})？[y/N] " confirm || return 0
+                    if [[ "${confirm,,}" == y ]]; then
+                        ports_manage close "$raw_ports" --proto "$proto" --yes || echo '关闭端口未完成，请核对上方提示。'
+                    else
+                        echo '已取消关闭端口。'
+                    fi
+                fi ;;
+            4)
+                if ! ports_manage clean-dnat; then
+                    read -rp '确认清理以上指向无监听死端口的残留 PREROUTING 转发规则？[y/N] ' confirm || return 0
+                    if [[ "${confirm,,}" == y ]]; then
+                        ports_manage clean-dnat --yes || echo '清理未完成，请检查权限与防火墙状态。'
+                    else
+                        echo '已取消清理。'
+                    fi
+                fi ;;
+            5)
+                read -rp '输入要诊断的端口号（多个用空格或逗号分隔，回车取消）：' raw_ports || return 0
+                if [[ -z "${raw_ports// /}" ]]; then continue; fi
+                ports_manage check "$raw_ports" || true ;;
+            6)
+                read -rp '确认清空由端口管理器添加的全部自定义放行/封禁规则（不影响 HY2 节点与原有服务）？[y/N] ' confirm || return 0
+                if [[ "${confirm,,}" == y ]]; then
+                    ports_manage reset --yes || echo '清空未完成，请检查上方提示。'
+                else
+                    echo '已取消清空。'
+                fi ;;
+            0|'') return 0 ;;
+            *) echo '请输入 C 区的 1–6，或输入 0 返回首页。' ;;
+        esac
+        panel_pause 'C 区' || return 0
+    done
+}
+
 panel_clear() {
     if [[ -t 1 && "${TERM:-dumb}" != dumb ]]; then printf '\033[H\033[2J'; fi
 }
@@ -6445,6 +7439,10 @@ uninstall() (
             fi
         fi
         nodes_tool reserve-ports || echo "  未能清理源端口保留，请检查 /etc/sysctl.d/99-buds-hy2-reserved-ports.conf。" >&2
+        if { command -v iptables >/dev/null 2>&1 && iptables -S INPUT 2>/dev/null | grep -qE 'buds-(open-port|port-block)'; } ||
+           { command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qE 'buds-(open-port|port-block)'; }; then
+            echo "  提示：通过端口管理器添加的自定义端口规则已保留（避免影响同机其他服务）。"
+        fi
         echo -e "\n  ${C_BAR}  ${C_GREEN}✔ Hysteria 2 服务已卸载，本项目创建的防火墙规则已清理，原有 Nginx 及其他系统服务未作修改。${C_RESET}\n"
     else
         echo -e "\n  已取消卸载。\n"
@@ -7211,15 +8209,18 @@ show_menu() {
         nodes_options "$width"
         panel_section "$C_CYAN" 'B WARP 分流管理'
         warp_options "$width"
+        panel_section "$C_GREEN" 'C 端口与防火墙'
+        ports_options "$width"
         if (( width < 56 )); then
             printf '  %bU. 更新脚本    V. 端到端验收\n  R. 回退脚本    0. 退出%b\n' "$C_GRAY_LIGHT" "$C_RESET"
         else
             printf '  %bU. 更新脚本    V. 端到端验收    R. 回退脚本    0. 退出%b\n' "$C_GRAY_LIGHT" "$C_RESET"
         fi
-        read -rp '先选区域 [A/B] › ' choice || return 0
+        read -rp '先选区域 [A/B/C] › ' choice || return 0
         case "${choice^^}" in
             A) nodes_menu; continue ;;
             B) warp_menu; continue ;;
+            C) ports_menu; continue ;;
             U)
                 if update_script && [[ -x "$BUDS_CLI" ]]; then
                     panel_pause '首页' || return 0
@@ -7232,7 +8233,7 @@ show_menu() {
                     exec "$BUDS_CLI" hy2
                 fi ;;
             0) return 0 ;;
-            *) echo '请先输入 A 或 B 进入对应区域，再输入该区的编号。' ;;
+            *) echo '请先输入 A、B 或 C 进入对应区域，再输入该区的编号。' ;;
         esac
         panel_pause '首页' || return 0
     done
@@ -7259,6 +8260,7 @@ case "$1" in
     restart|stop|start|link|client) nodes_manage "$1" main ;;
     warp) shift; warp_manage "$@" ;;
     nodes|node) shift; nodes_manage "$@" ;;
+    ports|port) shift; ports_manage "$@" ;;
     renew-hook) upgrade_cert_hook "${2:-}" ;;
     renew-test) renew_test ;;
     uninstall) uninstall "${2:-}" ;;
