@@ -2145,8 +2145,8 @@ inspect_web_coexistence "  "
         (self.config / "config.yaml").touch()
         def mock_run(*args, **kwargs):
             if args[:2] == ("ss", "-H"):
-                return SimpleNamespace(stdout='UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=101,fd=9))\n')
-            return SimpleNamespace(stdout="0")
+                return SimpleNamespace(stdout='UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=101,fd=9))\n', returncode=0)
+            return SimpleNamespace(stdout="0", returncode=1)
         manager["run"] = mock_run
         reserves, _ = manager["port_conflicts"]("work")
         self.assertTrue(any(span == (443, 443) and "HTTP/3" in desc for span, desc in reserves))

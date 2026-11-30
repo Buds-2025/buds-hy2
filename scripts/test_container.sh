@@ -4,6 +4,15 @@ set -euo pipefail
 [[ -f /.dockerenv && ! -e /etc/hysteria/config.yaml && ! -e /usr/local/bin/buds ]] || exit 1
 umask 077
 work=$(mktemp -d)
+SITE_PID=""
+HTTP_PID=""
+CLIENT_PID=""
+trap '
+    for p in "$CLIENT_PID" "$HTTP_PID" "$SITE_PID"; do
+        [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+    done
+    rm -rf -- "$work"
+' EXIT
 
 # Prepare a coexisting HTTPS website on TCP 443 BEFORE installing buds-hy2.
 # On minimal images curl/openssl/python3 may arrive during install.sh; start pre-existing listener if python3+openssl exist,
@@ -69,6 +78,7 @@ printf 'warp=off\nloc=US\n' > "$work/public/trace"
 printf 'source=split-domain\n' > "$work/public/split"
 printf 'source=direct-ip\n' > "$work/public/ip"
 python3 -m http.server 18080 --bind 127.0.0.1 --directory "$work/public" > "$work/http.log" 2>&1 &
+HTTP_PID=$!
 
 # Verify built-in read-only end-to-end node verification (real native HY2 client -> server).
 BUDS_VERIFY_DIRECT_URL="http://127.0.0.1:18080/trace" \
