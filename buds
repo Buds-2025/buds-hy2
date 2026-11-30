@@ -4,12 +4,10 @@ set -e
 CONFIG_DIR="/etc/hysteria"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 CLIENT_CONFIG_FILE="${CONFIG_DIR}/client.yaml"
-SCRIPT_VERSION="1.7.5"
+SCRIPT_VERSION="1.8.0"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
-UPDATE_REPO_URL="https://raw.githubusercontent.com/Buds-2025/buds-hy2/updates"
-UPDATE_PUBLIC_KEY="/etc/buds-hy2/update.pub"
-VERSION_CACHE_FILE="${CONFIG_DIR}/.version_cache"
+UPDATE_URL="https://raw.githubusercontent.com/Buds-2025/buds-hy2/main/buds"
 PROCESS_PATTERN='/usr/local/bin/hysteria server (-c|--config) /etc/hysteria/config[.]yaml'
 
 # 优雅终端色彩 · MiMo Code 极客调色盘
@@ -3719,6 +3717,8 @@ uninstall() (
             echo "还有附加节点或待恢复的节点配置。请在多节点管理中逐个处理后再卸载。" >&2
             return 1
         fi
+        if command -v flock >/dev/null; then exec 8>/run/buds-hy2-update.lock && flock -x 8 || return 1; fi
+        auto_update disable || return 1
         if [[ -f "$WARP_DIR/.buds-managed" ]]; then warp_manage disable || return 1; fi
         if ! cleanup_renewal; then
             echo "  卸载已停止：续签任务未能清理，请处理后重试。" >&2
@@ -3758,7 +3758,7 @@ uninstall() (
             sed -i '\|^/usr/local/bin/hysteria-service start$|d' /etc/rc.local
         fi
         if [[ "$HY2_CLI" -ef "$BUDS_CLI" || ( -L "$HY2_CLI" && $(readlink -- "$HY2_CLI") == "$BUDS_CLI" ) ]]; then rm -f -- "$HY2_CLI" || return 1; fi
-        rm -f /usr/local/bin/hysteria "$BUDS_CLI" /usr/local/bin/hysteria-service || return 1
+        rm -f /usr/local/bin/hysteria "$BUDS_CLI.previous" "$BUDS_CLI" /usr/local/bin/hysteria-service || return 1
         rm -f -- "$CONFIG_DIR"/{config.yaml,client.yaml,server.crt,server.key,.public_port,.nat-mode,.version_cache} /var/log/hysteria.log /etc/logrotate.d/hysteria || return 1
         [[ ! -d "$CONFIG_DIR/nodes" ]] || rmdir -- "$CONFIG_DIR/nodes" || return 1
         if [[ -d "$CONFIG_DIR" ]] && ! rmdir -- "$CONFIG_DIR"; then echo "已保留 $CONFIG_DIR 中的其他文件。"; fi
@@ -3781,83 +3781,6 @@ uninstall() (
     fi
 )
 
-is_version_newer() {
-    local remote="$1" current="$2"
-    [[ -z "$remote" || -z "$current" || "$remote" == "$current" ]] && return 1
-
-    local -a r_parts c_parts
-    IFS='.' read -r -a r_parts <<< "$remote"
-    IFS='.' read -r -a c_parts <<< "$current"
-
-    local max_len=${#r_parts[@]}
-    [[ ${#c_parts[@]} -gt $max_len ]] && max_len=${#c_parts[@]}
-
-    local i
-    for ((i=0; i<max_len; i++)); do
-        local r="${r_parts[i]:-0}"
-        local c="${c_parts[i]:-0}"
-        r="${r//[^0-9]/}"
-        c="${c//[^0-9]/}"
-        [[ -z "$r" ]] && r=0
-        [[ -z "$c" ]] && c=0
-        if (( 10#$r > 10#$c )); then
-            return 0
-        elif (( 10#$r < 10#$c )); then
-            return 1
-        fi
-    done
-    return 1
-}
-
-valid_release_version() {
-    [[ "$1" =~ ^(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$ ]]
-}
-
-read_script_version() {
-    sed -n 's/^SCRIPT_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$1"
-}
-
-fetch_repo_version() (
-    [[ -s "$UPDATE_PUBLIC_KEY" ]] || return 1
-    local tmp version query
-    tmp=$(mktemp -d) || return 2
-    trap 'rm -rf -- "$tmp"' EXIT
-    # 分支更新时两个文件的缓存可能先后刷新。重取整对文件，始终用已安装公钥验签。
-    for query in '' "?check=$(date +%s)-$RANDOM"; do
-        curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 6 --max-filesize 128 \
-            "$UPDATE_REPO_URL/buds.version$query" -o "$tmp/version" 2>/dev/null || return 1
-        if curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 6 --max-filesize 16384 \
-                "$UPDATE_REPO_URL/buds.version.sig$query" -o "$tmp/version.sig" 2>/dev/null &&
-                openssl dgst -sha256 -verify "$UPDATE_PUBLIC_KEY" -signature "$tmp/version.sig" "$tmp/version" >/dev/null 2>&1; then
-            break
-        fi
-        if [[ -n "$query" ]]; then echo "仓库更新版本验签失败。" >&2; return 2; fi
-    done
-    version=$(cat "$tmp/version") || return 2
-    valid_release_version "$version" || return 2
-    printf '%s\n' "$version"
-)
-
-check_remote_version() {
-    local force="${1:-false}" now cache_time remote_ver
-    now=$(date +%s) || return 1
-
-    if [[ "$force" != true && -f "$VERSION_CACHE_FILE" ]]; then
-        IFS=: read -r cache_time remote_ver < "$VERSION_CACHE_FILE" || true
-        if [[ "$cache_time" =~ ^[1-9][0-9]{0,11}$ ]] &&
-            valid_release_version "$remote_ver" && (( now >= cache_time && now - cache_time < 1800 )); then
-            printf '%s\n' "$remote_ver"
-            return 0
-        fi
-    fi
-
-    remote_ver=$(fetch_repo_version) || return 1
-    if [[ -d "$CONFIG_DIR" ]]; then
-        (umask 077; printf '%s:%s\n' "$now" "$remote_ver" > "$VERSION_CACHE_FILE") 2>/dev/null || true
-    fi
-    printf '%s\n' "$remote_ver"
-}
-
 ensure_hy2_alias() {
     if [[ -L "$HY2_CLI" && $(readlink -- "$HY2_CLI") == "$BUDS_CLI" || "$HY2_CLI" -ef "$BUDS_CLI" ]]; then return 0; fi
     if [[ -e "$HY2_CLI" || -L "$HY2_CLI" ]]; then
@@ -3868,78 +3791,96 @@ ensure_hy2_alias() {
 }
 
 update_script() (
-    if [[ ! -s "$UPDATE_PUBLIC_KEY" ]]; then
-        printf '缺少可信发布公钥 %s，请按 README 安装。\n' "$UPDATE_PUBLIC_KEY" >&2
-        return 1
-    fi
-    local remote_ver
-    if ! remote_ver=$(check_remote_version true); then
-        echo "无法获取有效的仓库更新版本，请检查网络、更新分支和签名。" >&2
-        return 1
-    fi
-    if is_version_newer "$SCRIPT_VERSION" "$remote_ver"; then
-        printf '当前脚本 v%s 高于签名渠道 v%s，保留当前版本。\n' "$SCRIPT_VERSION" "$remote_ver"
-        return 0
-    fi
-    if ! is_version_newer "$remote_ver" "$SCRIPT_VERSION"; then
-        printf '当前已是最新版本（v%s）。\n' "$SCRIPT_VERSION"
-        return 0
-    fi
-    if ! command -v flock >/dev/null 2>&1; then
-        echo "更新需要 flock，请安装系统提供的 flock 工具。" >&2
-        return 1
-    fi
-
-    local target_dir installed_ver tmp_dir release_url downloaded_ver lock_fd
+    local mode=${1:-apply} target_dir work version
     target_dir=$(dirname "$BUDS_CLI") || return 1
-    # 持锁重新检查已安装版本，避免并发更新用较旧版本覆盖新版本。
-    (umask 077; : >> "${UPDATE_PUBLIC_KEY}.lock") || return 1
-    exec {lock_fd}<> "${UPDATE_PUBLIC_KEY}.lock" || return 1
-    flock -x "$lock_fd" || return 1
-    if [[ -f "$BUDS_CLI" ]]; then
-        installed_ver=$(read_script_version "$BUDS_CLI") || return 1
-        if valid_release_version "$installed_ver" && ! is_version_newer "$remote_ver" "$installed_ver"; then
-            printf '已安装 v%s，无需替换。\n' "$installed_ver"
-            return 0
+    if [[ "$mode" == apply ]]; then
+        command -v flock >/dev/null || { echo "更新需要系统工具 flock。" >&2; return 1; }
+        exec 8>/run/buds-hy2-update.lock && flock -x 8 || return 1
+    fi
+    [[ -f "$BUDS_CLI" && ! -L "$BUDS_CLI" ]] || { echo "找不到可更新的本地管理脚本。" >&2; return 1; }
+    work=$(mktemp -d "$target_dir/.buds_update.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    local timeout=25
+    [[ "$mode" != menu ]] || timeout=4
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time "$timeout" --max-filesize 1048576 \
+        "$UPDATE_URL" -o "$work/buds" || { echo "读取 GitHub main 失败。" >&2; return 1; }
+    version=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$work/buds")
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || $(head -n 1 "$work/buds") != '#!/usr/bin/env bash' ||
+          $(tail -n 1 "$work/buds") != '# end buds-hy2 CLI' ]] || ! bash -n "$work/buds"; then
+        echo "下载文件不完整或脚本格式错误，更新已取消。" >&2; return 1
+    fi
+    if cmp -s "$work/buds" "$BUDS_CLI"; then
+        [[ "$mode" == menu ]] || echo "已与 main 一致（v$version）。"
+        return 0
+    fi
+    case "$mode" in
+        menu) echo "$version"; return 0 ;;
+        check) echo "可更新至 main 的 v$version（脚本内容有变化）。"; return 0 ;;
+    esac
+    [[ $(bash "$work/buds" hy2 version </dev/null) == "buds-hy2 v$version" ]] || { echo "新版 CLI 自检失败。" >&2; return 1; }
+    cp -p -- "$BUDS_CLI" "$work/previous" && mv -fT -- "$work/previous" "$BUDS_CLI.previous" &&
+        chmod 755 "$work/buds" && mv -f -- "$work/buds" "$BUDS_CLI" || return 1
+    ensure_hy2_alias || true
+    echo "已从 GitHub main 更新至 v$version。"
+)
+
+check_remote_version() { update_script menu; }
+
+auto_update() (
+    local action=${1:-status} dir=/etc/systemd/system name=buds-hy2-update
+    local cron=/etc/cron.hourly/buds-hy2-update unit target content
+    local service=$'[Unit]\nDescription=Update the buds HY2 management script\nAfter=network-online.target\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/buds hy2 update'
+    local timer=$'[Unit]\nDescription=Hourly buds HY2 management script update\n[Timer]\nOnCalendar=hourly\nPersistent=true\nRandomizedDelaySec=180\n[Install]\nWantedBy=timers.target'
+    local job=$'#!/bin/sh\nexec /usr/local/bin/buds hy2 update'
+    [[ ! -d /etc/periodic/hourly ]] || cron=/etc/periodic/hourly/buds-hy2-update
+    case "$action" in
+        status) if has_systemd; then systemctl is-enabled "$name.timer" && systemctl is-active "$name.timer"
+                else [[ -f "$cron" ]] && echo "$cron" && { pgrep -x cron || pgrep -x crond; } >/dev/null; fi; return ;;
+        enable|disable) ;;
+        *) echo "用法：buds hy2 auto-update enable|disable|status"; return 2 ;;
+    esac
+    local -a files=() contents=()
+    if has_systemd; then
+        files+=("$dir/$name.service" "$dir/$name.timer"); contents+=("$service" "$timer")
+    elif [[ -d "${cron%/*}" ]]; then
+        if [[ "$action" == enable ]] && ! { pgrep -x cron || pgrep -x crond; } >/dev/null; then
+            echo "请先启用系统 cron，再执行 buds hy2 auto-update enable。" >&2; return 1
         fi
+        files+=("$cron"); contents+=("$job")
+    else
+        [[ "$action" == disable ]] && return 0
+        echo "没有可用的系统定时器。可由宿主机定时执行 buds hy2 update。" >&2; return 1
     fi
-
-    tmp_dir=$(mktemp -d "${target_dir}/.buds_update.XXXXXX") || return 1
-    trap 'rm -rf -- "$tmp_dir"' EXIT
-    release_url="$UPDATE_REPO_URL/releases/$remote_ver"
-    if ! curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 20 --max-filesize 1048576 \
-        "${release_url}/buds" -o "${tmp_dir}/buds" ||
-        ! curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 20 --max-filesize 16384 \
-        "${release_url}/buds.sig" -o "${tmp_dir}/buds.sig"; then
-        echo "下载发布脚本或签名失败，已保留现有脚本。" >&2
-        return 1
+    local i stage
+    for i in "${!files[@]}"; do
+        target=${files[i]}
+        if [[ -e "$target" || -L "$target" ]]; then
+            if [[ -L "$target" || ! -f "$target" ]] || ! cmp -s "$target" <(printf '%s\n' "${contents[i]}"); then
+                echo "已有定制文件 $target，请核对。" >&2; return 1
+            fi
+        fi
+    done
+    if [[ "$action" == disable ]]; then
+        local present=false
+        for target in "${files[@]}"; do [[ ! -e "$target" ]] || present=true; done
+        [[ "$present" == true ]] || return 0
+        if has_systemd && [[ -f "$dir/$name.timer" ]]; then systemctl disable --now "$name.timer" || return 1; fi
+        for target in "${files[@]}"; do [[ ! -e "$target" ]] || rm -f -- "$target" || return 1; done
+    else
+        command -v flock >/dev/null || { echo "请安装 flock 后启用自动更新。" >&2; return 1; }
+        for i in "${!files[@]}"; do
+            target=${files[i]}
+            [[ ! -e "$target" ]] || continue
+            stage=$(mktemp "$target.XXXXXX") || return 1
+            printf '%s\n' "${contents[i]}" > "$stage" && chmod 644 "$stage" &&
+                { [[ "$target" != "$cron" ]] || chmod 755 "$stage"; } && ln -- "$stage" "$target" || { rm -f "$stage"; return 1; }
+            rm -f "$stage"
+        done
     fi
-    if ! openssl dgst -sha256 -verify "$UPDATE_PUBLIC_KEY" \
-        -signature "${tmp_dir}/buds.sig" "${tmp_dir}/buds" >/dev/null 2>&1; then
-        echo "发布签名验证失败，已保留现有脚本。" >&2
-        return 1
+    if has_systemd; then
+        systemctl daemon-reload || return 1
+        if [[ "$action" == enable ]]; then systemctl enable --now "$name.timer" || return 1; fi
     fi
-
-    downloaded_ver=$(read_script_version "${tmp_dir}/buds") || return 1
-    if [[ "$downloaded_ver" != "$remote_ver" ]]; then
-        echo "下载脚本版本不匹配，已保留现有脚本。" >&2
-        return 1
-    fi
-    if [[ "$(head -n 1 "${tmp_dir}/buds")" != '#!/usr/bin/env bash' ]] ||
-        ! bash -n "${tmp_dir}/buds" 2>/dev/null; then
-        echo "新脚本语法校验未通过，已保留现有脚本。" >&2
-        return 1
-    fi
-    if [[ -d "$BUDS_CLI" ]] ||
-        ! chmod 755 "${tmp_dir}/buds" || ! mv -f "${tmp_dir}/buds" "$BUDS_CLI"; then
-        echo "无法替换管理脚本，已保留现有脚本。" >&2
-        return 1
-    fi
-    if ! ensure_hy2_alias; then
-        echo "主脚本已更新，hy2 快捷链接创建失败，可继续使用 buds。" >&2
-    fi
-    rm -f "$VERSION_CACHE_FILE" 2>/dev/null || true
-    printf '脚本已成功更新至 v%s！\n' "$remote_ver"
 )
 
 warp_domains_menu() {
@@ -4109,7 +4050,7 @@ show_menu() {
         listen=$(get_listen)
         [[ -z "$listen" ]] && listen="未配置"
         has_update=false
-        if is_version_newer "$remote_ver" "$SCRIPT_VERSION"; then
+        if [[ -n "$remote_ver" ]]; then
             has_update=true
         fi
 
@@ -4168,28 +4109,12 @@ case "$1" in
     renew-test) renew_test ;;
     uninstall) uninstall ;;
     update) update_script ;;
-    check-update)
-        if [[ ! -s "$UPDATE_PUBLIC_KEY" ]]; then
-            printf '缺少可信发布公钥 %s，请按 README 安装。\n' "$UPDATE_PUBLIC_KEY" >&2
-            exit 1
-        fi
-        if ! r_ver=$(check_remote_version true); then
-            echo "无法获取有效的仓库更新版本，请检查网络、更新分支和签名。" >&2
-            exit 1
-        fi
-        if is_version_newer "$r_ver" "$SCRIPT_VERSION"; then
-            echo "新版本可用: v${r_ver} (当前: v${SCRIPT_VERSION})"
-            exit 0
-        elif is_version_newer "$SCRIPT_VERSION" "$r_ver"; then
-            echo "当前脚本 v$SCRIPT_VERSION 高于签名渠道 v$r_ver。"
-        else
-            echo "已是最新版本: v$SCRIPT_VERSION"
-            exit 0
-        fi
-        ;;
+    check-update) update_script check ;;
+    auto-update) auto_update "$2" ;;
     version|-v|--version)
         echo "buds-hy2 v${SCRIPT_VERSION}"
         exit 0
         ;;
     *) show_menu ;;
 esac
+# end buds-hy2 CLI

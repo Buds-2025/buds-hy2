@@ -8,26 +8,16 @@
 
 ## 快速安装
 
-从 [updates 分支](https://github.com/Buds-2025/buds-hy2/tree/updates) 取得 `update.pub`（PEM 格式），用 `openssl pkey -pubin -in update.pub -outform DER | openssl dgst -sha256` 计算公钥指纹，并与维护者通过独立可信渠道提供的指纹核对。核对后以 root 身份安装公钥：
-
-```bash
-install -d -m 0755 -o root -g root /etc/buds-hy2
-install -m 0644 -o root -g root update.pub /etc/buds-hy2/update.pub
-```
-
-从仓库更新分支的 `releases/` 目录选择版本。将下方版本号换为所选版本，验签成功后运行安装器：
+使用root下载GitHub主分支的安装器并运行。
 
 ```bash
 (
   set -e
-  version=1.7.5
-  base="https://raw.githubusercontent.com/Buds-2025/buds-hy2/updates/releases/$version"
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
-  curl -q -fsSL --proto '=https' --proto-redir '=https' "$base/install.sh" -o "$work/install.sh"
-  curl -q -fsSL --proto '=https' --proto-redir '=https' "$base/install.sh.sig" -o "$work/install.sh.sig"
-  openssl dgst -sha256 -verify /etc/buds-hy2/update.pub -signature "$work/install.sh.sig" "$work/install.sh"
-  test "$(grep -m 1 '^SCRIPT_VERSION=' "$work/install.sh")" = "SCRIPT_VERSION=\"$version\""
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 60 \
+    https://raw.githubusercontent.com/Buds-2025/buds-hy2/main/install.sh -o "$work/install.sh"
+  bash -n "$work/install.sh"
   bash "$work/install.sh"
 )
 ```
@@ -74,7 +64,7 @@ buds hy2 renew-test  # 模拟测试证书自动续签逻辑
 buds hy2 uninstall   # 安全卸载服务
 ```
 
-脚本更新从仓库 `updates` 分支读取签名版本清单，再按版本下载并验签脚本。更新需要 `curl`、`openssl`、`flock` 和可信公钥。v1.5.0 及更早版本需先按下文「从旧管理脚本迁移」进行一次验签迁移。
+新装后默认每小时从GitHub的main分支检查一次管理脚本，systemd主机有最多三分钟随机延迟。内容有变化就更新，同版本号的修复也会同步。首页U或`buds hy2 update`可立即更新。自动更新只替换管理脚本，上一份保存在/usr/local/bin/buds.previous。使用buds hy2 auto-update status、disable、enable查看、关闭或启用定时任务。精简容器需要宿主机定时执行更新命令，或提供运行中的cron及每小时任务目录。
 
 如果旧版导出的 `client.yaml` 把服务器地址拆成两行，运行 `buds hy2 client` 即可修复。脚本会沿用原公网端口，从服务端配置补回空缺的认证和混淆密码，并保留客户端的带宽和本地监听设置。
 
@@ -164,25 +154,18 @@ buds hy2 warp domains reset                        # 用内置 Google 清单替�
 
 ### 从旧管理脚本迁移
 
-先按上面的步骤安装可信公钥。选择已签名的版本，验签后在同一文件系统内替换管理脚本。此操作只更新 CLI，沿用已有节点配置和证书。
+v1.7.5及以前版本使用旧更新地址。已有节点以root执行一次以下命令，即可迁移到主分支并启用自动更新。
 
 ```bash
 (
   set -e
-  version=1.7.5
-  base="https://raw.githubusercontent.com/Buds-2025/buds-hy2/updates/releases/$version"
-  work=$(mktemp -d /usr/local/bin/.buds_upgrade.XXXXXX)
+  work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
-  curl -q -fsSL --proto '=https' --proto-redir '=https' "$base/buds" -o "$work/buds"
-  curl -q -fsSL --proto '=https' --proto-redir '=https' "$base/buds.sig" -o "$work/buds.sig"
-  openssl dgst -sha256 -verify /etc/buds-hy2/update.pub -signature "$work/buds.sig" "$work/buds"
-  grep -Fx "SCRIPT_VERSION=\"$version\"" "$work/buds"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 60 \
+    https://raw.githubusercontent.com/Buds-2025/buds-hy2/main/buds -o "$work/buds"
   bash -n "$work/buds"
-  chmod 755 "$work/buds"
-  mv -f "$work/buds" /usr/local/bin/buds
-  if [ ! -e /usr/local/bin/hy2 ] && [ ! -L /usr/local/bin/hy2 ]; then
-    ln -s /usr/local/bin/buds /usr/local/bin/hy2
-  fi
+  bash "$work/buds" hy2 update
+  /usr/local/bin/buds hy2 auto-update enable
 )
 ```
 
@@ -210,20 +193,6 @@ Let's Encrypt模式会复用并启用已有续签定时器或cron任务，缺失
 
 开发验证：`python scripts/test_regressions.py`执行隔离回归测试（需Python 3和Bash），`python scripts/sync_cli.py --check`检查CLI与安装器内嵌版本的一致性。回归测试使用临时文件和系统命令替身。GitHub Actions另在隔离的Linux网络命名空间验证源端口保留，并在Debian和Alpine容器中完成真实安装、启停和原生客户端传输。
 
-## 仓库更新资产
+## 维护者发布
 
-使用独立保管的 RSA 或 ECDSA 私钥签署同步后的 `buds` 和 `install.sh`，并签署版本文件：
-
-```bash
-set -e
-python3 scripts/sync_cli.py --check
-version=$(sed -n 's/^SCRIPT_VERSION="\([0-9.]*\)"$/\1/p' buds)
-test -n "$version"
-test "$(grep -m 1 '^SCRIPT_VERSION=' install.sh)" = "SCRIPT_VERSION=\"$version\""
-printf '%s\n' "$version" > buds.version
-openssl dgst -sha256 -sign /secure/path/update.key -out buds.version.sig buds.version
-openssl dgst -sha256 -sign /secure/path/update.key -out buds.sig buds
-openssl dgst -sha256 -sign /secure/path/update.key -out install.sh.sig install.sh
-```
-
-将 `update.pub`、`buds.version`、`buds.version.sig` 放在 `updates` 分支根目录，将 `buds`、`buds.sig`、`install.sh`、`install.sh.sig` 放在该分支的 `releases/$version/` 下。用一次提交发布版本目录和版本清单。保留已发布的版本目录，并通过独立可信渠道分发公钥指纹。
+修改独立脚本buds后，运行`python scripts/sync_cli.py`同步安装器。测试通过后将改动推送到main。服务器经HTTPS直接读取该分支的buds，仓库写权限决定将在哪些机器上以root运行新代码。建议通过分支保护要求回归测试通过才能合并。HY2核心程序下载和TLS证书仍使用各自原有的校验机制。

@@ -1860,116 +1860,60 @@ cleanup_renewal
 """, expected=1)
         self.assertNotIn("OVERWRITE", self.actions())
 
-    def test_version_comparison_logic(self):
-        output = self.shell("""
-is_version_newer "1.2.1" "1.2.0" && echo "PASS1"
-is_version_newer "1.2.0" "1.2.0" || echo "PASS2"
-is_version_newer "1.1.9" "1.2.0" || echo "PASS3"
-is_version_newer "1.10.0" "1.9.0" && echo "PASS4"
-is_version_newer "2.0.0" "1.9.9" && echo "PASS5"
-is_version_newer "v1.3.0" "1.2.0" && echo "PASS6"
-is_version_newer "" "1.2.0" || echo "PASS7"
-""")
-        self.assertEqual(output.strip().splitlines(), [f"PASS{i}" for i in range(1, 8)])
-
-    def test_remote_version_uses_only_fresh_cache(self):
-        out = self.shell("""
-printf '%s:2.0.0\n' "$(date +%s)" > "$VERSION_CACHE_FILE"
-curl() { echo CURL_CALLED >> "$ACTION_FILE"; return 1; }
-check_remote_version
-""")
-        self.assertEqual(out.strip(), "2.0.0")
-        self.assertNotIn("CURL_CALLED", self.actions())
-        key = self.directory / "etc/buds-hy2/update.pub"
-        key.parent.mkdir()
-        key.write_text("nonempty fixture")
-
-        out = self.shell("""
-printf '%s:2.0.0\n' "$(( $(date +%s) + 3600 ))" > "$VERSION_CACHE_FILE"
-curl() { echo CURL_CALLED >> "$ACTION_FILE"; return 1; }
-check_remote_version
-""", expected=1)
-        self.assertEqual(out, "")
-        self.assertIn("CURL_CALLED", self.actions())
-
-    def test_update_verifies_repository_manifest_and_script_before_replacing_script(self):
-        target_cli = self.directory / "usr/local/bin/buds"
-        target_cli.parent.mkdir(parents=True)
-        initial = '#!/usr/bin/env bash\nSCRIPT_VERSION="1.3.1"\n'
-        target_cli.write_text(initial, encoding="utf-8", newline="\n")
-        public_key = self.directory / "etc/buds-hy2/update.pub"
-        public_key.parent.mkdir(parents=True)
-        release_script = self.directory / "release-buds"
-        private_key = self.directory / "fixture.key"
-        signature = self.directory / "release-buds.sig"
-        manifest = self.directory / "release-buds.version"
-        manifest_sig = self.directory / "release-buds.version.sig"
-
-        def openssl(*args):
-            subprocess.run([OPENSSL, *map(str, args)], check=True, capture_output=True)
-
-        def sign_script(contents):
-            release_script.write_text(contents, encoding="utf-8", newline="\n")
-            openssl("dgst", "-sha256", "-sign", private_key, "-out", signature, release_script)
-
-        openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", private_key)
-        openssl("pkey", "-in", private_key, "-pubout", "-out", public_key)
-        manifest.write_text("1.4.0\n", encoding="utf-8", newline="\n")
-        openssl("dgst", "-sha256", "-sign", private_key, "-out", manifest_sig, manifest)
-        mock_download = """
-SCRIPT_VERSION=1.3.1
-flock() { [[ "$1" == -x && "$2" =~ ^[0-9]+$ ]]; }
-curl() {
-    case " $* " in
-        *'/updates/buds.version '*|*'/updates/buds.version?check='*) cp "$SANDBOX/release-buds.version" "${!#}" ;;
-        *'/updates/buds.version.sig '*|*'/updates/buds.version.sig?check='*) cp "$SANDBOX/release-buds.version.sig" "${!#}" ;;
-        *'/updates/releases/1.4.0/buds '*) cp "$SANDBOX/release-buds" "${!#}" ;;
-        *'/updates/releases/1.4.0/buds.sig '*) cp "$SANDBOX/release-buds.sig" "${!#}" ;;
-        *) return 1 ;;
-    esac
-}
-update_script 2>&1
+    def test_main_content_update_and_failed_download_preserve_working_cli(self):
+        cli = self.directory / "usr/local/bin/buds"
+        cli.parent.mkdir(parents=True)
+        initial = '#!/usr/bin/env bash\nSCRIPT_VERSION="1.8.0"\necho old\n'
+        cli.write_text(initial)
+        fixture = self.directory / "repo"
+        valid = initial.replace('echo old', 'echo "buds-hy2 v1.8.0"') + '# end buds-hy2 CLI\n'
+        mock = """flock() { :; }
+curl() { [[ "$*" == *"/main/buds "* ]] && cp "$SANDBOX/repo" "${!#}"; }
 """
-        valid = '#!/usr/bin/env bash\nSCRIPT_VERSION="1.4.0"\necho updated\n'
-        manifest.write_text("9.9.9\n", encoding="utf-8", newline="\n")
-        out = self.shell(mock_download, expected=1)
-        self.assertIn("仓库更新版本验签失败", out)
-        self.assertEqual(target_cli.read_text(encoding="utf-8"), initial)
-        manifest.write_text("1.4.0\n", encoding="utf-8", newline="\n")
-        mixed_cache = mock_download.replace('case " $* " in', '''case " $* " in
-        *'/updates/buds.version.sig '*) printf stale > "${!#}" ;;
-        *'/updates/buds.version?check='*) echo retry >> "$ACTION_FILE"; cp "$SANDBOX/release-buds.version" "${!#}" ;;''')
-        self.assertEqual(self.shell(mixed_cache.replace("update_script 2>&1", "fetch_repo_version")).strip(), "1.4.0")
-        self.assertEqual(self.actions(), "retry\n")
-        sign_script(valid)
-        release_script.write_text(valid + "echo changed\n", encoding="utf-8", newline="\n")
-        out = self.shell(mock_download, expected=1)
-        self.assertIn("发布签名验证失败", out)
-        self.assertEqual(target_cli.read_text(encoding="utf-8"), initial)
-        self.assertEqual(list(target_cli.parent.glob(".buds_update.*")), [])
+        for content in ("<html>", valid.replace("# end buds-hy2 CLI", ""), valid.replace("echo ", "if then ")):
+            fixture.write_text(content, newline="\n")
+            self.shell(mock + "update_script", expected=1)
+            self.assertEqual(cli.read_text(), initial)
+        fixture.write_text(valid, newline="\n")
+        self.assertIn("可更新", self.shell(mock + "update_script check"))
+        self.assertEqual(cli.read_text(), initial)
+        self.shell(mock + "update_script")
+        self.assertEqual(cli.read_text(), valid)
+        self.assertEqual(cli.with_name("buds.previous").read_text(), initial)
+        self.assertIn("已与 main 一致", self.shell(mock + "update_script"))
+        self.shell("flock() { :; }; curl() { return 22; }; update_script", expected=1)
+        self.assertEqual(cli.read_text(), valid)
 
-        sign_script(valid.replace("1.4.0", "9.9.9"))
-        out = self.shell(mock_download, expected=1)
-        self.assertIn("版本不匹配", out)
-        self.assertEqual(target_cli.read_text(encoding="utf-8"), initial)
+    def test_hourly_timer_is_idempotent_and_preserves_custom_units(self):
+        self.shell("""has_systemd() { :; }; flock() { :; }
+mkdir -p "$SANDBOX/etc/systemd/system"
+auto_update enable
+auto_update enable
+timer="$SANDBOX/etc/systemd/system/buds-hy2-update.timer"
+grep -Fxq OnCalendar=hourly "$timer"
+echo custom >> "$timer"
+if auto_update disable; then exit 9; fi
+grep -Fxq custom "$timer"
+sed -i '/^custom$/d' "$timer"
+auto_update disable
+[[ ! -e "$timer" ]]
+""")
 
-        sign_script(valid + "if then invalid syntax\n")
-        out = self.shell(mock_download, expected=1)
-        self.assertIn("语法校验未通过", out)
-        self.assertEqual(target_cli.read_text(encoding="utf-8"), initial)
-
-        sign_script(valid)
-        out = self.shell(mock_download)
-        self.assertIn("脚本已成功更新至 v1.4.0", out)
-        self.assertEqual(target_cli.read_text(encoding="utf-8"), valid)
-        self.assertEqual(list(target_cli.parent.glob(".buds_update.*")), [])
-
-        out = self.shell(mock_download)
-        self.assertIn("已安装 v1.4.0", out)
-
-    def test_update_requires_provisioned_key(self):
-        out = self.shell('SCRIPT_VERSION=1.3.1\ncurl() { echo "1.4.0"; }\nupdate_script 2>&1\n', expected=1)
-        self.assertIn("缺少可信发布公钥", out)
+    @unittest.skipUnless(os.name == "posix", "requires Linux flock")
+    def test_concurrent_updates_install_once_and_keep_original_backup(self):
+        cli = self.directory / "usr/local/bin/buds"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("old cli\n")
+        candidate = self.directory / "repo"
+        candidate.write_text('#!/usr/bin/env bash\nSCRIPT_VERSION="1.8.0"\necho "buds-hy2 v1.8.0"\n# end buds-hy2 CLI\n')
+        self.shell('''
+curl() { command sleep 0.2; cp "$SANDBOX/repo" "${!#}"; }
+update_script & a=$!
+update_script & b=$!
+wait "$a"; wait "$b"
+''')
+        self.assertEqual(cli.read_bytes(), candidate.read_bytes())
+        self.assertEqual(cli.with_name("buds.previous").read_text(), "old cli\n")
 
     def test_disabled_ufw_matches_proto_from_format(self):
         self.journal("ufw|4|runtime|24443/udp\n")
