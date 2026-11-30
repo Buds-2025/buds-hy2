@@ -76,6 +76,8 @@ chmod 600 "$WORK/warp.conf"
 ip netns add "$PEER_NS"
 ip -n "$PEER_NS" link set lo up
 ip -n "$PEER_NS" addr add 1.1.1.1/32 dev lo
+ip -n "$PEER_NS" addr add 198.51.100.80/32 dev lo
+ip -n "$PEER_NS" -6 addr add 2001:db8::80/128 dev lo
 
 cat > "$WORK/peer_servers.py" <<'PY'
 import http.server
@@ -85,9 +87,13 @@ import struct
 import threading
 
 RECORDS_A = {
-    "split.example.test.": "10.200.1.1",
-    "direct.example.test.": "10.200.1.1",
+    "split.example.test.": "198.51.100.80",
+    "direct.example.test.": "198.51.100.80",
     "one.one.one.one.": "1.1.1.1",
+}
+RECORDS_AAAA = {
+    "split.example.test.": "2001:db8::80",
+    "direct.example.test.": "2001:db8::80",
 }
 
 def parse_qname(data, offset=12):
@@ -112,10 +118,13 @@ class DNSHandler(socketserver.BaseRequestHandler):
             return
         qtype, qclass = struct.unpack("!HH", data[end_qname:end_qname + 4])
         question = data[12:end_qname + 4]
-        ip = RECORDS_A.get(qname)
-        if qtype == 1 and ip:
+        if qtype == 1 and qname in RECORDS_A:
             header = struct.pack("!HHHHHH", int.from_bytes(tid, "big"), 0x8180, 1, 1, 0, 0)
-            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, qclass, 30, 4) + socket.inet_aton(ip)
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, qclass, 30, 4) + socket.inet_aton(RECORDS_A[qname])
+            sock.sendto(header + question + answer, self.client_address)
+        elif qtype == 28 and qname in RECORDS_AAAA:
+            header = struct.pack("!HHHHHH", int.from_bytes(tid, "big"), 0x8180, 1, 1, 0, 0)
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 28, qclass, 30, 16) + socket.inet_pton(socket.AF_INET6, RECORDS_AAAA[qname])
             sock.sendto(header + question + answer, self.client_address)
         else:
             header = struct.pack("!HHHHHH", int.from_bytes(tid, "big"), 0x8180, 1, 0, 0, 0)
@@ -128,7 +137,7 @@ class DualEgressHTTP(http.server.BaseHTTPRequestHandler):
             src = src.split("::ffff:", 1)[1]
         if src in ("172.16.0.2", "fd00:6275:6473::2"):
             body = f"warp=on\nip={src}\nloc=US\nsource=warp-wireguard\n".encode()
-        elif src == "10.200.1.2":
+        elif src in ("10.200.1.2", "fd00:200:1::2"):
             body = f"warp=off\nip={src}\nloc=US\nsource=native-direct\n".encode()
         else:
             body = f"warp=unknown\nip={src}\nsource=unexpected\n".encode()
@@ -144,11 +153,15 @@ class DualEgressHTTP(http.server.BaseHTTPRequestHandler):
 class ThreadingUDPServer(socketserver.ThreadingMixIn, socketserver.UDPServer):
     allow_reuse_address = True
 
-class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+class DualStackHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    address_family = socket.AF_INET6
     allow_reuse_address = True
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
 
 dns_srv = ThreadingUDPServer(("0.0.0.0", 53), DNSHandler)
-http_srv = ThreadingHTTPServer(("0.0.0.0", 18080), DualEgressHTTP)
+http_srv = DualStackHTTPServer(("::", 18080), DualEgressHTTP)
 threading.Thread(target=dns_srv.serve_forever, daemon=True).start()
 http_srv.serve_forever()
 PY
@@ -175,10 +188,13 @@ ip link add veth-node type veth peer name veth-peer
 ip link set veth-peer netns "$PEER_NS"
 
 ip addr add 10.200.1.2/24 dev veth-node
+ip -6 addr add fd00:200:1::2/64 dev veth-node nodad
 ip link set veth-node up
 ip route add default via 10.200.1.1 dev veth-node
+ip -6 route add default via fd00:200:1::1 dev veth-node
 
 ip -n "$PEER_NS" addr add 10.200.1.1/24 dev veth-peer
+ip -n "$PEER_NS" -6 addr add fd00:200:1::1/64 dev veth-peer nodad
 ip -n "$PEER_NS" link set veth-peer up
 ip -n "$PEER_NS" link add wg0 type wireguard
 ip -n "$PEER_NS" addr add 172.16.0.1/24 dev wg0
@@ -337,17 +353,28 @@ SHIM
 chmod 755 "$WORK/shim/systemctl"
 
 echo "=== [1/3] Positive E2E Verification: Native Direct vs Real WireGuard Split ==="
+dump_logs() {
+    echo "--- sing-box.log ---" >&2; cat "$WORK/sing-box.log" 2>/dev/null >&2 || true
+    echo "--- hy2-server.log ---" >&2; cat "$WORK/hy2-server.log" 2>/dev/null >&2 || true
+    echo "--- stub53.log ---" >&2; cat "$WORK/stub53.log" 2>/dev/null >&2 || true
+    echo "--- peer.log ---" >&2; cat "$WORK/peer.log" 2>/dev/null >&2 || true
+}
+VERIFY_RC=0
 VERIFY_OUT=$(
     PATH="$WORK/shim:$PATH" \
     BUDS_VERIFY_DIRECT_URL="http://direct.example.test:18080/trace" \
     BUDS_VERIFY_SPLIT_URL="http://split.example.test:18080/trace" \
-    BUDS_VERIFY_IP_URL="http://10.200.1.1:18080/ip" \
+    BUDS_VERIFY_IP_URL="http://198.51.100.80:18080/ip" \
     /usr/local/bin/buds hy2 verify main 2>&1
-)
+) || VERIFY_RC=$?
 printf '%s\n' "$VERIFY_OUT"
-grep -q "访问普通域名 → warp=off" <<< "$VERIFY_OUT"
-grep -q "warp=on ip=172.16.0.2" <<< "$VERIFY_OUT"
-grep -q "客户端预解析真实 IP 边界：warp=off" <<< "$VERIFY_OUT"
+if (( VERIFY_RC != 0 )); then
+    dump_logs
+    exit "$VERIFY_RC"
+fi
+grep -q "访问普通域名 → warp=off" <<< "$VERIFY_OUT" || { dump_logs; exit 1; }
+grep -Eq "warp=on ip=(172\.16\.0\.2|fd00:6275:6473::2)" <<< "$VERIFY_OUT" || { dump_logs; exit 1; }
+grep -q "客户端预解析真实 IP 边界：warp=off" <<< "$VERIFY_OUT" || { dump_logs; exit 1; }
 
 echo "=== [2/3] Negative E2E Proof: Verify MUST Reject Bypassed Split Traffic ==="
 echo 1 > "$WORK/bypass_flag"
@@ -387,7 +414,8 @@ hop_ok=false
 for ((i=0; i<20; i++)); do
     if HOP_REPLY=$(ip netns exec "$PEER_NS" curl -qfsS --max-time 3 --noproxy '' \
             --proxy socks5h://127.0.0.1:21080 http://split.example.test:18080/trace 2>/dev/null) &&
-        grep -q '^warp=on$' <<< "$HOP_REPLY" && grep -q '^ip=172\.16\.0\.2$' <<< "$HOP_REPLY"; then
+        grep -q '^warp=on$' <<< "$HOP_REPLY" &&
+        grep -Eq '^ip=(172\.16\.0\.2|fd00:6275:6473::2)$' <<< "$HOP_REPLY"; then
         hop_ok=true
         break
     fi
