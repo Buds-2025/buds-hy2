@@ -964,7 +964,7 @@ if warp_target_check 2>&1; then exit 9; fi
 """)
         self.assertIn("IPv4 HTTPS 204", result)
         self.assertIn("IPv6 业务探测失败", result)
-        self.assertEqual(len(self.actions().splitlines()), 2)
+        self.assertEqual(len(self.actions().splitlines()), 3)
 
     def test_refresh_updates_next_watch_and_boot_without_systemctl_actions(self):
         python = shlex.quote(Path(sys.executable).as_posix())

@@ -16,7 +16,7 @@ OVERRIDE_DIR="/etc/systemd/system/hysteria-server.service.d"
 OVERRIDE_FILE="${OVERRIDE_DIR}/override.conf"
 SERVICE_FILE="/etc/systemd/system/hysteria-server.service"
 SYSCTL_FILE="/etc/sysctl.d/99-hysteria-performance.conf"
-SCRIPT_VERSION="1.8.0"
+SCRIPT_VERSION="1.8.1"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
 
@@ -285,6 +285,9 @@ collect_parameters() {
 
     validate_domain
 
+    info "网站共存预检：已有 TCP 80/443 可与同号 UDP 共存，HTTP/3 会占用 UDP 端口。"
+    if command -v ss >/dev/null; then ss -H -lnutp | awk '$5 ~ /:(80|443)$/ {print}' || true; fi
+    info "Cloudflare 普通橙云不能转发任意 HY2 UDP 端口。节点域名应指向公网 UDP 入口。"
     DEFAULT_RANDOM_PORT=$(generate_random_port) || return 1
     echo -e "\n${C_BOLD}端口配置支持以下格式：${C_RESET}"
     echo -e "  - ${C_GRAY}直接回车${C_RESET} : 随机高位单端口 (如 ${C_CYAN}${DEFAULT_RANDOM_PORT}${C_RESET})"
@@ -1258,7 +1261,7 @@ set -e
 CONFIG_DIR="/etc/hysteria"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 CLIENT_CONFIG_FILE="${CONFIG_DIR}/client.yaml"
-SCRIPT_VERSION="1.8.0"
+SCRIPT_VERSION="1.8.1"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
 UPDATE_URL="https://raw.githubusercontent.com/Buds-2025/buds-hy2/main/buds"
@@ -3303,17 +3306,20 @@ for address in addresses:
         sys.exit("系统解析绕过 WARP：" + address)
     print(ip.version, address)
 PY
-        ) && [[ -n "$records" ]] || return 1
+        ) && [[ -n "$records" ]] || { echo "$host DNS 查询失败。" >&2; result=1; continue; }
         while read -r family ip; do
             endpoint=$ip
             [[ "$family" == 6 ]] && endpoint="[$ip]"
-            if code=$(curl -q --noproxy '*' "-$family" --resolve "$host:443:$endpoint" \
-                    -sS --max-time 12 -o /dev/null -w '%{http_code}' "https://$host/generate_204") && [[ "$code" == 204 ]]; then
-                echo "$host IPv$family HTTPS 204"
-            else
-                echo "$host IPv$family 业务探测失败（HTTP ${code:-000}），请核对该地址族的分流出口。" >&2
-                result=1
-            fi
+            local attempt
+            for attempt in 1 2; do
+                if code=$(curl -q --noproxy '*' "-$family" --resolve "$host:443:$endpoint" \
+                        -sS --max-time 12 -o /dev/null -w '%{http_code} %{time_total}' "https://$host/generate_204") && [[ "${code%% *}" == 204 ]]; then
+                    echo "$host IPv$family HTTPS 204（第 $attempt 次，耗时 ${code#* } 秒）"
+                    break
+                fi
+                echo "$host IPv$family 业务探测失败（第 $attempt 次，HTTP 和耗时：${code:-000}）。" >&2
+                if [[ "$attempt" == 2 ]]; then result=1; fi
+            done
         done <<< "$records"
     done
     return "$result"
@@ -3373,28 +3379,37 @@ from pathlib import Path
 
 path = Path(sys.argv[1])
 selected = path.read_text().strip() if path.is_file() else "auto"
-
+import socket
+import time
+try:
+    available = {row[0] for row in socket.getaddrinfo("gemini.google.com", 443, type=socket.SOCK_STREAM)}
+except OSError as exc:
+    sys.exit(f"Gemini 系统解析失败：{exc}")
+failed = False
 for family in ("4", "6"):
-    if selected in ("ipv4", "ipv6") and selected != "ipv" + family:
+    if (selected in ("ipv4", "ipv6") and selected != "ipv" + family) or (socket.AF_INET if family == "4" else socket.AF_INET6) not in available:
         print(f"Gemini IPv{family} 入口：当前地址族设置未发布此类虚拟地址。")
         continue
-    try:
+    for attempt in (1, 2):
+        start = time.monotonic()
         result = subprocess.run(["curl", "-q", "-" + family, "--noproxy", "*", "-sS",
                                  "--max-time", "10", "--max-filesize", "4194304",
                                  "-H", "Accept-Language: en-US,en", "-w", "\n%{http_code}",
                                  "https://gemini.google.com/app"],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)
-    except subprocess.TimeoutExpired:
-        print(f"Gemini IPv{family} 入口：探测超时。")
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        page, _, status = result.stdout.rpartition(b"\n")
+        state = "超时" if result.returncode == 28 else f"curl={result.returncode}"
+        print(f"Gemini IPv{family} 第{attempt}次：HTTP {status.decode(errors='replace')}，{state}，{time.monotonic()-start:.1f} 秒")
+        if not result.returncode and status[:1] in (b"2", b"3"):
+            break
+    else:
+        failed = True
         continue
-    if result.returncode:
-        print(f"Gemini IPv{family} 入口：无可用连接或请求失败。")
-        continue
-    page, status = result.stdout.rsplit(b"\n", 1)
     region = sorted(set(re.findall(rb'\[1,null,null,\d+,\d+,"([A-Z]{3})"', page)))
     code = ", ".join(tag.decode("ascii") for tag in region) or "未知"
     print(f"Gemini IPv{family} 入口：HTTP {status.decode('ascii')} · 页面地区标记 {code}")
 print("以上是未登录页面的检测结果。登录后的实际服务可用性请在 Gemini 中确认。")
+sys.exit(int(failed))
 PY
 }
 
@@ -3502,14 +3517,13 @@ warp_manage() (
             warp_verify routes-only || failed=1
             warp_trace || failed=1
             warp_target_check || failed=1
-            (( failed == 0 )) || return 1
             if [[ -s "$WARP_DIR/domains" ]]; then
-                echo "分流规则和抽查的出口连通。"
-                warp_gemini_check
+                warp_gemini_check || failed=1
+                if (( failed == 0 )); then echo "分流规则和抽查的出口连通。"; fi
             else
-                echo "检测通过。域名清单为空，当前流量使用原有出口。"
+                echo "域名清单为空，当前流量使用原有出口。"
             fi
-            return ;;
+            return "$failed" ;;
         enable) ;;
         *) echo "用法：buds hy2 warp {doctor|setup [--new-profile|--managed-core]|dns-switch|dns-restore|enable [配置路径]|status|check|refresh|repair|disable|domains|gemini-family [auto|ipv4|ipv6]}"; return 2 ;;
     esac
