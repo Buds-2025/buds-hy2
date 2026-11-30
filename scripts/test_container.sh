@@ -86,11 +86,14 @@ BUDS_VERIFY_SPLIT_URL="http://127.0.0.1:18080/split" \
 BUDS_VERIFY_IP_URL="http://127.0.0.1:18080/ip" \
 buds hy2 verify main
 
-# Verify rollback restores previous CLI without dropping HY2 or breaking coexisting site.
+# Verify rollback restores previous CLI once, preserves rolled-back sample on repeat call, without dropping HY2 or breaking coexisting site.
 cp -p /usr/local/bin/buds /usr/local/bin/buds.previous
 sed -i 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="9.9.9"/' /usr/local/bin/buds
 buds hy2 rollback | grep -q "回退至"
 [[ "$(buds hy2 version)" != "buds-hy2 v9.9.9" ]]
+grep -q 'SCRIPT_VERSION="9.9.9"' /usr/local/bin/buds.rolled-back
+buds hy2 rollback | grep -q "已是备份版本"
+grep -q 'SCRIPT_VERSION="9.9.9"' /usr/local/bin/buds.rolled-back
 check_site
 
 sed '1s/node.invalid:/127.0.0.1:/' /etc/hysteria/client.yaml > "$work/client.yaml"

@@ -4,7 +4,7 @@ set -e
 CONFIG_DIR="/etc/hysteria"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 CLIENT_CONFIG_FILE="${CONFIG_DIR}/client.yaml"
-SCRIPT_VERSION="1.8.1"
+SCRIPT_VERSION="1.8.2"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
 UPDATE_URL="https://raw.githubusercontent.com/Buds-2025/buds-hy2/main/buds"
@@ -136,6 +136,22 @@ get_listen() {
         fi
     fi
     echo "$listen"
+}
+
+get_listen_host() {
+    local raw="" host=""
+    if [[ -f "$CONFIG_FILE" ]]; then
+        raw=$(sed -n 's/^[[:space:]]*listen:[[:space:]]*\(.*\)/\1/p' "$CONFIG_FILE" 2>/dev/null | tr -d ' "\047\r' | head -1)
+        if [[ "$raw" =~ ^(\[[^]]+\]):[0-9]+(-[0-9]+)?$ ]]; then
+            host="${BASH_REMATCH[1]}"
+        elif [[ "$raw" =~ ^([^:\[]+):[0-9]+(-[0-9]+)?$ ]]; then
+            host="${BASH_REMATCH[1]}"
+        fi
+    fi
+    case "$host" in
+        ""|"0.0.0.0"|"*"|"[::]"|"::") echo "" ;;
+        *) echo "$host" ;;
+    esac
 }
 
 legacy_client_ports() {
@@ -336,7 +352,11 @@ log() {
 
 restart() {
     if has_systemd; then
-        systemctl restart hysteria-server || return 1
+        if ! systemctl restart hysteria-server; then
+            systemctl daemon-reload 2>/dev/null || true
+            systemctl reset-failed hysteria-server 2>/dev/null || true
+            systemctl restart hysteria-server || return 1
+        fi
     elif has_openrc; then
         rc-service hysteria-server restart || return 1
     elif [[ -x /usr/local/bin/hysteria-service ]]; then
@@ -370,7 +390,11 @@ stop() {
 
 start() {
     if has_systemd; then
-        systemctl start hysteria-server || return 1
+        if ! systemctl start hysteria-server; then
+            systemctl daemon-reload 2>/dev/null || true
+            systemctl reset-failed hysteria-server 2>/dev/null || true
+            systemctl start hysteria-server || return 1
+        fi
     elif has_openrc; then
         rc-service hysteria-server start || return 1
     elif [[ -x /usr/local/bin/hysteria-service ]]; then
@@ -606,6 +630,7 @@ sync_node_certificate() (
     set -euo pipefail
     umask 077
     local domain=$1 dest=$2 cert_name=${3:-$1} lineage work cert_pub key_pub
+    local -a ca_opts=()
     [[ "$cert_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && "$cert_name" != *..* ]] ||
         { echo "无效的 Certbot 证书名称：$cert_name" >&2; return 1; }
     lineage="/etc/letsencrypt/live/$cert_name"
@@ -617,11 +642,13 @@ sync_node_certificate() (
     work=$(mktemp -d "$dest/.cert-sync.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
     cp -L -- "$lineage/fullchain.pem" "$work/cert" && cp -L -- "$lineage/privkey.pem" "$work/key" || return 1
+    [[ -n "${BUDS_SSL_CA_FILE:-}" && -f "${BUDS_SSL_CA_FILE}" ]] && ca_opts=(-CAfile "$BUDS_SSL_CA_FILE")
     cert_pub=$(openssl x509 -in "$work/cert" -noout -pubkey) &&
         key_pub=$(openssl pkey -in "$work/key" -passin pass: -pubout) &&
         [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] &&
-        openssl verify -partial_chain -trusted "$work/cert" -verify_hostname "$domain" "$work/cert" >/dev/null ||
-        { echo "新证书无效、已过期或与私钥不匹配。" >&2; return 1; }
+        openssl x509 -in "$work/cert" -noout -checkend 0 >/dev/null 2>&1 &&
+        openssl verify ${ca_opts[@]+"${ca_opts[@]}"} -purpose sslserver -verify_hostname "$domain" -untrusted "$work/cert" "$work/cert" >/dev/null 2>&1 ||
+        { echo "新证书无效、非受信任权威 CA 签发、已过期或与私钥不匹配。" >&2; return 1; }
     if id hysteria >/dev/null 2>&1; then chown root:hysteria "$work/cert" "$work/key" || return 1; fi
     chmod 640 "$work/cert" "$work/key" || return 1
     if [[ -f "$dest/server.key" ]]; then cp -p -- "$dest/server.key" "$work/previous" || return 1; fi
@@ -648,7 +675,7 @@ cert_hook_kind() {
     [[ -f "$hook" && ! -L "$hook" ]] || return 1
     domain=$(sed -nE 's/^sync_node_certificate ([A-Za-z0-9.-]+) .*/\1/p' "$hook")
     if [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ ]]; then
-        name=$(awk 'END {if (NF >= 4) print $4}' "$hook")
+        name=$(awk 'END {if (NF >= 4) print $4}' "$hook" | tr -d "'\"" || true)
         if [[ -n "$name" && "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] && cmp -s "$hook" <(render_cert_hook "$domain" "$name"); then
             echo current; return 0
         fi
@@ -656,10 +683,13 @@ cert_hook_kind() {
             echo current; return 0
         fi
         fn_hash=$(sed '1,2d;$d' "$hook" | openssl dgst -sha256 2>/dev/null | awk '{print tolower($NF)}') || fn_hash=""
-        if [[ "$fn_hash" == de1dad0895c9b6542b7919a9e6cb5a47f05a884b9453bad2364a8f8b244039f4 ]] &&
+        if [[ "$fn_hash" == de1dad0895c9b6542b7919a9e6cb5a47f05a884b9453bad2364a8f8b244039f4 ||
+              "$fn_hash" == d08bcfbe544fc9575fb9c133f79fab59192bfde0f5dc73e4d2db915dfad0c756 ]] &&
             cmp -s <(head -n 2 "$hook") <(printf '#!/usr/bin/env bash\n# buds-hy2 certificate deploy hook\n') &&
-            cmp -s <(tail -n 1 "$hook") <(printf 'sync_node_certificate %q %q\n' "$domain" "$CONFIG_DIR"); then
-            echo current; return 0
+            { cmp -s <(tail -n 1 "$hook") <(printf 'sync_node_certificate %q %q\n' "$domain" "$CONFIG_DIR") ||
+              { [[ -n "$name" && "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] &&
+                cmp -s <(tail -n 1 "$hook") <(printf 'sync_node_certificate %q %q %q\n' "$domain" "$CONFIG_DIR" "$name"); }; }; then
+            echo legacy; return 0
         fi
     fi
     body=$(tail -n +6 "$hook" | openssl dgst -sha256) || return 1
@@ -799,7 +829,9 @@ inspect_web_coexistence() {
 
 discover_matching_lineages() {
     local domain=$1 live_root="/etc/letsencrypt/live" dir name cert key cert_pub key_pub enddate sans
+    local -a ca_opts=()
     [[ -d "$live_root" && ! -L "$live_root" ]] || return 0
+    [[ -n "${BUDS_SSL_CA_FILE:-}" && -f "${BUDS_SSL_CA_FILE}" ]] && ca_opts=(-CAfile "$BUDS_SSL_CA_FILE")
     for dir in "$live_root"/*; do
         [[ -d "$dir" && ! -L "$dir" ]] || continue
         name=$(basename "$dir")
@@ -811,7 +843,7 @@ discover_matching_lineages() {
         key_pub=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) || continue
         [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] || continue
         openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || continue
-        openssl verify -partial_chain -trusted "$cert" -verify_hostname "$domain" "$cert" >/dev/null 2>&1 || continue
+        openssl verify ${ca_opts[@]+"${ca_opts[@]}"} -purpose sslserver -verify_hostname "$domain" -untrusted "$cert" "$cert" >/dev/null 2>&1 || continue
         enddate=$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || echo "未知")
         sans=$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null |
             tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | paste -sd ',' - || true)
@@ -820,50 +852,140 @@ discover_matching_lineages() {
     done
 }
 
+resolve_newest_matching_lineage() {
+    local domain=$1 prefer_cert_file=${2:-} name best_name="" best_rank=-1 best_mtime=-1
+    local cert mtime rank target_pub="" cert_pub=""
+    if [[ -n "$prefer_cert_file" && -s "$prefer_cert_file" ]]; then
+        target_pub=$(openssl x509 -in "$prefer_cert_file" -noout -pubkey 2>/dev/null || true)
+    fi
+    while IFS='|' read -r name _; do
+        [[ -n "$name" ]] || continue
+        cert="/etc/letsencrypt/live/$name/fullchain.pem"
+        mtime=$(stat -Lc '%Y' -- "$cert" 2>/dev/null || echo 0)
+        [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
+        rank=1
+        if [[ "$name" == "$domain" || "$name" =~ ^"${domain}"-[0-9]+$ ]]; then
+            rank=2
+        fi
+        if [[ -n "$target_pub" ]]; then
+            cert_pub=$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null || true)
+            if [[ -n "$cert_pub" && "$cert_pub" == "$target_pub" ]]; then
+                rank=3
+            fi
+        fi
+        if (( rank > best_rank || (rank == best_rank && mtime >= best_mtime) )); then
+            best_rank=$rank
+            best_mtime=$mtime
+            best_name=$name
+        fi
+    done < <(discover_matching_lineages "$domain")
+    [[ -n "$best_name" ]] || return 1
+    printf '%s\n' "$best_name"
+}
+
 find_nginx_webroot() {
     local target_domain=${1:-${DOMAIN:-}} root_dir="" file
     local -a confs=()
     for file in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf /etc/nginx/http.d/*.conf /etc/nginx/nginx.conf; do
         [[ -f "$file" ]] && confs+=("$file")
     done
-    if (( ${#confs[@]} > 0 )) && [[ -n "$target_domain" ]]; then
+    if (( ${#confs[@]} > 0 )); then
         root_dir=$(awk -v dom="$(printf '%s' "$target_domain" | tr 'A-Z' 'a-z')" '
-            function check_block() {
-                if (matched && block_root != "") { print block_root; found = 1; exit }
-                matched = 0; block_root = ""
+            function unquote(val) {
+                gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", val)
+                return val
+            }
+            function finalize_server(    chosen) {
+                if (!in_srv) return
+                chosen = (acme_root != "" ? acme_root : srv_root)
+                if (chosen != "") {
+                    if (first_srv_root == "") first_srv_root = chosen
+                    if (is_default && default_srv_root == "") default_srv_root = chosen
+                    if (dom != "") {
+                        if (matched == 2 && exact_root == "") exact_root = chosen
+                        else if (matched == 1 && wild_root == "") wild_root = chosen
+                    }
+                }
+                in_srv = 0; srv_depth = 0; in_acme_loc = 0; acme_depth = 0
+                matched = 0; is_default = 0; srv_root = ""; acme_root = ""
+            }
+            FNR == 1 {
+                finalize_server()
+                depth = 0; stmt = ""
             }
             {
                 line = $0; sub(/#.*/, "", line)
-                if (line ~ /(^|[[:space:];{}])server[[:space:]]*\{/) { check_block(); in_srv = 1 }
-                if (in_srv && line ~ /^[[:space:]]*server_name[[:space:]]+/) {
-                    tmp = line; sub(/^[[:space:]]*server_name[[:space:]]+/, "", tmp); sub(/;.*/, "", tmp)
-                    n = split(tolower(tmp), names, /[[:space:]]+/)
-                    for (i = 1; i <= n; i++) {
-                        pat = names[i]
-                        if (pat == dom) matched = 1
-                        else if (substr(pat, 1, 2) == "*." && length(dom) > length(pat) - 1 &&
-                                 substr(dom, length(dom) - length(pat) + 2) == substr(pat, 2)) matched = 1
-                        else if (substr(pat, 1, 1) == "." && length(dom) > length(pat) &&
-                                 substr(dom, length(dom) - length(pat) + 1) == pat) matched = 1
+                gsub(/[{};]/, " & ", line)
+                ntok = split(line, toks, /[[:space:]]+/)
+                for (t = 1; t <= ntok; t++) {
+                    tok = toks[t]
+                    if (tok == "") continue
+                    if (tok == "{") {
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", stmt)
+                        if (!in_srv && stmt == "server") {
+                            in_srv = 1; srv_depth = depth + 1
+                            matched = 0; is_default = 0; srv_root = ""; acme_root = ""
+                        } else if (in_srv && depth == srv_depth && stmt ~ /^location([[:space:]]|$)/) {
+                            loc = stmt
+                            sub(/^location[[:space:]]+(([=~*]+|\^~)[[:space:]]+)?/, "", loc)
+                            loc = unquote(loc)
+                            if (loc ~ /^\/\.well-known(\/acme-challenge)?\/?$/) {
+                                in_acme_loc = 1; acme_depth = depth + 1
+                            }
+                        }
+                        depth++
+                        stmt = ""
+                    } else if (tok == "}") {
+                        if (in_acme_loc && depth == acme_depth) { in_acme_loc = 0; acme_depth = 0 }
+                        if (in_srv && depth == srv_depth) { finalize_server() }
+                        if (depth > 0) depth--
+                        stmt = ""
+                    } else if (tok == ";") {
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", stmt)
+                        if (in_srv && depth == srv_depth) {
+                            if (stmt ~ /^listen[[:space:]]+/ && stmt ~ /(^|[[:space:]])default_server([[:space:]]|$)/) {
+                                is_default = 1
+                            } else if (dom != "" && stmt ~ /^server_name[[:space:]]+/) {
+                                tmp = stmt; sub(/^server_name[[:space:]]+/, "", tmp)
+                                n = split(tolower(tmp), names, /[[:space:]]+/)
+                                for (i = 1; i <= n; i++) {
+                                    pat = unquote(names[i])
+                                    if (pat == dom) matched = 2
+                                    else if (matched < 1 && substr(pat, 1, 2) == "*." && length(dom) > length(pat) - 1 &&
+                                             substr(dom, length(dom) - length(pat) + 2) == substr(pat, 2)) matched = 1
+                                    else if (matched < 1 && substr(pat, 1, 1) == "." && length(dom) > length(pat) &&
+                                             substr(dom, length(dom) - length(pat) + 1) == pat) matched = 1
+                                }
+                            } else if (stmt ~ /^root[[:space:]]+/) {
+                                tmp = stmt; sub(/^root[[:space:]]+/, "", tmp)
+                                tmp = unquote(tmp)
+                                if (tmp != "") srv_root = tmp
+                            }
+                        } else if (in_srv && in_acme_loc && depth == acme_depth && stmt ~ /^root[[:space:]]+/) {
+                            tmp = stmt; sub(/^root[[:space:]]+/, "", tmp)
+                            tmp = unquote(tmp)
+                            if (tmp != "") acme_root = tmp
+                        }
+                        stmt = ""
+                    } else {
+                        stmt = (stmt == "" ? tok : stmt " " tok)
                     }
                 }
-                if (in_srv && line ~ /^[[:space:]]*root[[:space:]]+/) {
-                    tmp = line; sub(/^[[:space:]]*root[[:space:]]+/, "", tmp); sub(/;.*/, "", tmp)
-                    gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", tmp)
-                    if (tmp != "") block_root = tmp
-                }
             }
-            END { if (!found) check_block() }
+            END {
+                finalize_server()
+                if (exact_root != "") print exact_root
+                else if (wild_root != "") print wild_root
+                else if (default_srv_root != "") print default_srv_root
+                else if (dom == "" && first_srv_root != "") print first_srv_root
+            }
         ' "${confs[@]}" 2>/dev/null | head -1)
         if [[ -n "$root_dir" && -d "$root_dir" ]]; then
             echo "$root_dir"
             return 0
         fi
-    fi
-    if (( ${#confs[@]} > 0 )); then
-        root_dir=$(grep -h -E '^[[:space:]]*root[[:space:]]+' "${confs[@]}" 2>/dev/null | head -1 | awk '{print $2}' | tr -d ';'\''"')
-        if [[ -n "$root_dir" && -d "$root_dir" ]]; then
-            echo "$root_dir"
+        if [[ -n "$target_domain" ]]; then
+            echo ""
             return 0
         fi
     fi
@@ -878,13 +1000,13 @@ find_nginx_webroot() {
 }
 
 verify_webroot_challenge() (
-    local domain=$1 webroot=$2 challenge_dir probe_name probe_val body code
+    local domain=$1 webroot=$2 challenge_dir probe_name probe_val body code target reached=false
     [[ -n "$domain" && -d "$webroot" && ! -L "$webroot" ]] || return 1
     challenge_dir="$webroot/.well-known/acme-challenge"
     local created_wellknown=false created_challenge=false
     [[ -d "$webroot/.well-known" ]] || created_wellknown=true
     [[ -d "$challenge_dir" ]] || created_challenge=true
-    mkdir -p -m 0755 -- "$challenge_dir" 2>/dev/null || return 0
+    mkdir -p -m 0755 -- "$challenge_dir" 2>/dev/null || return 1
     probe_name=".buds-check-$(openssl rand -hex 6 2>/dev/null || echo $$)"
     probe_val="buds-acme-$(openssl rand -hex 8 2>/dev/null || echo ok)"
     trap '
@@ -892,14 +1014,28 @@ verify_webroot_challenge() (
         if [[ "$created_challenge" == true ]]; then rmdir -- "$challenge_dir" 2>/dev/null || true; fi
         if [[ "$created_wellknown" == true ]]; then rmdir -- "$webroot/.well-known" 2>/dev/null || true; fi
     ' EXIT
-    printf '%s' "$probe_val" > "$challenge_dir/$probe_name" && chmod 0644 "$challenge_dir/$probe_name" || return 0
-    if ! body=$(curl -q --noproxy '*' -sS --connect-timeout 2 --max-time 4 \
-            -H "Host: $domain" -w $'\n%{http_code}' "http://127.0.0.1/.well-known/acme-challenge/$probe_name" 2>/dev/null); then
-        return 0
+    printf '%s' "$probe_val" > "$challenge_dir/$probe_name" && chmod 0644 "$challenge_dir/$probe_name" || return 1
+    local -a targets=("127.0.0.1" "[::1]")
+    if command -v ss >/dev/null 2>&1; then
+        local bind_ip
+        while IFS= read -r bind_ip; do
+            [[ -n "$bind_ip" ]] && targets+=("$bind_ip")
+        done < <(ss -H -lnt 2>/dev/null | awk '$4 ~ /:[8][0]$/ {sub(/:80$/, "", $4); if ($4 != "0.0.0.0" && $4 != "*" && $4 != "[::]" && $4 != "127.0.0.1" && $4 != "[::1]") print $4}')
     fi
-    code=${body##*$'\n'}
-    body=${body%$'\n'*}
-    [[ "$code" == "200" && "$body" == "$probe_val" ]]
+    for target in "${targets[@]}"; do
+        if body=$(curl -q --noproxy '*' -sS --connect-timeout 2 --max-time 4 \
+                -H "Host: $domain" -w $'\n%{http_code}' "http://${target}/.well-known/acme-challenge/$probe_name" 2>/dev/null); then
+            reached=true
+            code=${body##*$'\n'}
+            body=${body%$'\n'*}
+            if [[ "$code" == "200" && "$body" == "$probe_val" ]]; then
+                return 0
+            fi
+        fi
+    done
+    # 若本机已有 HTTP 监听响应但返回内容/状态码不匹配，明确判定失败以阻止污染无关站点目录；
+    # 仅在完全无本地 TCP 80 可连（如离线单测桩）时放行交由 Certbot 自行校验。
+    [[ "$reached" == false ]]
 )
 
 ensure_certbot_dns_cloudflare() {
@@ -919,7 +1055,7 @@ ensure_certbot_dns_cloudflare() {
 issue_cloudflare_dns01_cert() (
     set -eo pipefail
     umask 077
-    local domain=$1 cf_token="" secret_dir="/etc/letsencrypt/.secrets" cred_file had_cred=false out rc=0
+    local domain=$1 cf_token="" secret_dir="/etc/letsencrypt/.secrets" cred_file stage_cred="" bak_cred="" had_cred=false out rc=0
     [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ && "$domain" != *..* ]] || { echo "无效域名：$domain" >&2; return 1; }
     if ! ensure_certbot_dns_cloudflare; then
         echo "当前系统缺少 certbot-dns-cloudflare 插件。请安装 python3-certbot-dns-cloudflare 后重试，或选用其他证书方式。" >&2
@@ -944,13 +1080,19 @@ issue_cloudflare_dns01_cert() (
     chmod 0700 "$secret_dir"
     cred_file="$secret_dir/buds-hy2-cloudflare-${domain}.ini"
     [[ ! -L "$cred_file" ]] || { echo "拒绝写入符号链接凭据文件：$cred_file" >&2; return 1; }
+    trap 'rm -f -- "${stage_cred:-}" "${bak_cred:-}" 2>/dev/null || true' EXIT
     if [[ -f "$cred_file" ]]; then
-        cp -p -- "$cred_file" "${cred_file}.bak" || return 1
+        bak_cred=$(mktemp "$secret_dir/.buds-cf-bak.XXXXXX") || return 1
+        chmod 0600 "$bak_cred"
+        cp -p -- "$cred_file" "$bak_cred" || return 1
         had_cred=true
     fi
-    printf 'dns_cloudflare_api_token = %s\n' "$cf_token" > "$cred_file"
-    chown root:root "$cred_file" 2>/dev/null || true
-    chmod 0600 "$cred_file"
+    stage_cred=$(mktemp "$secret_dir/.buds-cf.XXXXXX") || return 1
+    chmod 0600 "$stage_cred"
+    chown root:root "$stage_cred" 2>/dev/null || true
+    printf 'dns_cloudflare_api_token = %s\n' "$cf_token" > "$stage_cred"
+    mv -f -- "$stage_cred" "$cred_file"
+    stage_cred=""
     out=$(certbot certonly --dns-cloudflare \
         --dns-cloudflare-credentials "$cred_file" \
         --dns-cloudflare-propagation-seconds "${BUDS_CF_PROPAGATION_SECONDS:-20}" \
@@ -961,8 +1103,9 @@ issue_cloudflare_dns01_cert() (
         --non-interactive 2>&1) || rc=$?
     out=${out//"$cf_token"/[REDACTED]}
     if (( rc != 0 )); then
-        if [[ "$had_cred" == true ]]; then
-            mv -f -- "${cred_file}.bak" "$cred_file" 2>/dev/null || true
+        if [[ "$had_cred" == true && -n "$bak_cred" && -f "$bak_cred" ]]; then
+            mv -f -- "$bak_cred" "$cred_file" 2>/dev/null || true
+            bak_cred=""
         elif ! grep -RFqs -- "$cred_file" /etc/letsencrypt/renewal 2>/dev/null; then
             rm -f -- "$cred_file"
             rmdir -- "$secret_dir" 2>/dev/null || true
@@ -971,20 +1114,22 @@ issue_cloudflare_dns01_cert() (
         printf '%s\n' "$out" | tail -n 12 >&2
         return "$rc"
     fi
-    rm -f -- "${cred_file}.bak"
+    rm -f -- "${bak_cred:-}"
+    bak_cred=""
 )
 
 upgrade_cert_hook() {
-    local force_custom=${1:-} hook=/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh domain kind backup
+    local force_custom=${1:-} hook=/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh domain cert_name="" kind backup
     [[ -f "$hook" && ! -L "$hook" ]] || { echo "没有可迁移的 HY2 续签钩子。"; return 0; }
     if kind=$(cert_hook_kind "$hook"); then
         if [[ "$kind" == current ]]; then echo "已安装热更新钩子。"; return 0; fi
-        domain=$(sed -n '3s/^DOMAIN=//p' "$hook")
-        write_cert_hook "$hook" "$domain" && echo "已更新 HY2 续签钩子，下次续签生效。"
+        domain=$(sed -nE 's/^DOMAIN=([A-Za-z0-9.-]+)$/\1/p; s/^sync_node_certificate ([A-Za-z0-9.-]+) .*/\1/p' "$hook" | head -1)
+        cert_name=$(get_cert_lineage "$domain" 2>/dev/null || echo "$domain")
+        write_cert_hook "$hook" "$domain" "$cert_name" && echo "已更新 HY2 续签钩子，下次续签生效。"
         return
     fi
     echo "检测到定制续签钩子：$hook"
-    echo "标准热更新钩子行为：仅匹配对应 RENEWED_LINEAGE，校验公钥与域名后原子替换 server.crt/server.key，不重启 HY2 或 Nginx。"
+    echo "标准热更新钩子行为：仅匹配对应 RENEWED_LINEAGE，校验权威证书链、公钥与域名后原子替换 server.crt/server.key，不重启 HY2 或 Nginx。"
     if [[ "$force_custom" != "--migrate-custom" ]]; then
         echo "此钩子经过定制，默认保留（普通脚本更新绝不覆盖）。如需备份并切换为标准热更新钩子，请执行：buds hy2 renew-hook --migrate-custom" >&2
         return 1
@@ -992,10 +1137,30 @@ upgrade_cert_hook() {
     domain=$(get_domain)
     [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ && "$domain" != "your.domain.com" ]] ||
         { echo "无法确定有效节点域名，已取消迁移。" >&2; return 1; }
+    if ! cert_name=$(resolve_newest_matching_lineage "$domain" "$CONFIG_DIR/server.crt"); then
+        cert_name=$(sed -nE 's|.*/etc/letsencrypt/live/([a-zA-Z0-9][a-zA-Z0-9._-]*)(/.*)?|\1|p' "$hook" | head -1)
+        if [[ -n "$cert_name" && -d "/etc/letsencrypt/live/$cert_name" ]]; then
+            local -a ca_opts=()
+            [[ -n "${BUDS_SSL_CA_FILE:-}" && -f "${BUDS_SSL_CA_FILE}" ]] && ca_opts=(-CAfile "$BUDS_SSL_CA_FILE")
+            if ! openssl verify ${ca_opts[@]+"${ca_opts[@]}"} -purpose sslserver -verify_hostname "$domain" \
+                    -untrusted "/etc/letsencrypt/live/$cert_name/fullchain.pem" "/etc/letsencrypt/live/$cert_name/fullchain.pem" >/dev/null 2>&1; then
+                cert_name=""
+            fi
+        else
+            cert_name=""
+        fi
+    fi
+    if [[ -z "$cert_name" ]]; then
+        if [[ -d /etc/letsencrypt/live ]]; then
+            echo "未在 /etc/letsencrypt/live 下找到覆盖 $domain 的有效权威证书目录，已取消迁移并保留原钩子。" >&2
+            return 1
+        fi
+        cert_name="$domain"
+    fi
     backup="${CONFIG_DIR}/hysteria-sync.sh.bak.$(date +%Y%m%d%H%M%S)"
     (umask 077; cp -p -- "$hook" "$backup") || return 1
-    write_cert_hook "$hook" "$domain" "$domain" force &&
-        echo "已备份原定制钩子至 $backup，并切换为标准热更新钩子。"
+    write_cert_hook "$hook" "$domain" "$cert_name" force &&
+        echo "已备份原定制钩子至 $backup，并切换为标准热更新钩子（绑定证书名：$cert_name）。"
 }
 
 renew_test() {
@@ -1248,6 +1413,7 @@ WARP_WATCH=buds-warp-watch.service
 WARP_TIMER=buds-warp-watch.timer
 WARP_LIST=/etc/buds-hy2/warp-domains
 WARP_GEMINI_FAMILY=/etc/buds-hy2/warp-gemini-family
+WARP_EGRESS_FAMILY=/etc/buds-hy2/warp-egress-family
 WARP_TOOLS=/etc/buds-hy2/warp-tools
 WARP_DNS_STATE=/etc/buds-hy2/warp-dns
 WARP_DNS_DROPIN=/etc/systemd/resolved.conf.d/90-buds-warp-static-dns.conf
@@ -1562,6 +1728,89 @@ def atomic(path, data):
             if os.path.exists(f.name):
                 os.unlink(f.name)
 
+def tunnel_identity(cfg):
+    endpoints = cfg.get("endpoints", [])
+    if len(endpoints) == 1 and len(endpoints[0].get("peers", [])) == 1:
+        peer = endpoints[0]["peers"][0]
+        return [peer["address"], peer["public_key"]]
+    return None
+
+def effective_egress_family(cfg, dest, egress_path=None):
+    endpoint = cfg["endpoints"][0]
+    families = {ip_interface(a).version for a in endpoint["address"]}
+    families &= {ip_network(net).version for peer in endpoint["peers"] for net in peer["allowed_ips"]}
+    explicit = "auto"
+    if egress_path and os.path.isfile(egress_path):
+        explicit = Path(egress_path).read_text(encoding="utf-8").strip() or "auto"
+    if explicit not in ("auto", "ipv4", "ipv6"):
+        raise ValueError("WARP 出口地址族须为 auto、ipv4 或 ipv6。")
+    if explicit != "auto":
+        version = int(explicit[-1])
+        if version not in families:
+            raise ValueError(f"当前 WireGuard 配置没有可用的 {explicit.upper()} 隧道地址和 AllowedIPs。")
+        return explicit, families
+    fb_file = Path(dest) / "fallback-family"
+    if not fb_file.is_file():
+        fb_file = Path("fallback-family")
+    if fb_file.is_file():
+        try:
+            saved, fam = json.loads(fb_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            saved, fam = None, None
+        ident = tunnel_identity(cfg)
+        if ident and saved == ident and fam in ("ipv4", "ipv6") and int(fam[-1]) in families:
+            return fam, families
+    return "auto", families
+
+def apply_egress_family(cfg, selected, eff_family, families):
+    inbounds = cfg.get("inbounds", [])
+    tun_addrs = inbounds[0].get("address", []) if inbounds else []
+    tun_v4 = any(ip_interface(a).version == 4 for a in tun_addrs)
+    tun_v6 = any(ip_interface(a).version == 6 for a in tun_addrs)
+    for server in cfg["dns"]["servers"]:
+        if server.get("tag") == "real":
+            if eff_family == "ipv6" and 6 in families:
+                server["server"] = "2606:4700:4700::1111"
+            elif eff_family == "ipv4" and 4 in families:
+                server["server"] = "1.1.1.1"
+            else:
+                server["server"] = "1.1.1.1" if 4 in families else "2606:4700:4700::1111"
+    # 重建干净的 DNS 与路由规则，避免旧版单条 prefer_ipv4 把入站 IPv6 FakeIP 也强制导流到故障 IPv4。
+    query_types = ["A", "AAAA"] if tun_v6 else ["A"]
+    suppress_types = ["HTTPS", "SVCB"] + ([] if tun_v6 else ["AAAA"])
+    dns_rules = [
+        {"inbound": "split", "domain_suffix": selected, "query_type": query_types,
+         "action": "route", "server": "virtual", "rewrite_ttl": 5},
+        {"inbound": "split", "query_type": suppress_types, "action": "predefined", "rcode": "NOERROR"},
+    ]
+    if eff_family == "ipv6":
+        if tun_v6:
+            dns_rules.insert(0, {"inbound": "split", "domain_suffix": selected, "query_type": ["A"],
+                                 "action": "predefined", "rcode": "NOERROR"})
+        resolve_rules = [{"domain_suffix": selected, "action": "resolve", "server": "real", "strategy": "ipv6_only"}]
+    elif eff_family == "ipv4":
+        if tun_v6:
+            dns_rules.insert(0, {"inbound": "split", "domain_suffix": selected, "query_type": ["AAAA"],
+                                 "action": "predefined", "rcode": "NOERROR"})
+        resolve_rules = [{"domain_suffix": selected, "action": "resolve", "server": "real", "strategy": "ipv4_only"}]
+    elif families == {4, 6} and tun_v4 and tun_v6:
+        resolve_rules = [
+            {"source_ip_cidr": "198.18.240.1/32", "domain_suffix": selected,
+             "action": "resolve", "server": "real", "strategy": "prefer_ipv4"},
+            {"source_ip_cidr": "fd42:6275:6473::1/128", "domain_suffix": selected,
+             "action": "resolve", "server": "real", "strategy": "prefer_ipv6"},
+        ]
+    else:
+        strategy = "ipv4_only" if families == {4} else ("ipv6_only" if families == {6} else "prefer_ipv4")
+        resolve_rules = [{"domain_suffix": selected, "action": "resolve", "server": "real", "strategy": strategy}]
+    cfg["dns"]["rules"] = dns_rules
+    cfg["route"]["rules"] = [
+        {"ip_cidr": "198.18.240.2/32", "port": 53, "action": "hijack-dns"},
+        *resolve_rules,
+        {"domain_suffix": selected, "action": "route", "outbound": "warp"},
+        {"action": "reject"},
+    ]
+
 def gemini_resolver(cfg, selected, family_path):
     if not family_path or not os.path.isfile(family_path):
         return
@@ -1585,7 +1834,8 @@ def gemini_resolver(cfg, selected, family_path):
         raise ValueError(f"当前 WireGuard 配置没有可用的 {family.upper()} 隧道地址和 AllowedIPs。")
     wanted, suppressed = ("AAAA", "A") if version == 6 else ("A", "AAAA")
     dns_rules = cfg["dns"]["rules"]
-    if wanted not in dns_rules[0].get("query_type", []):
+    virtual_rule = next((r for r in dns_rules if r.get("server") == "virtual"), {})
+    if wanted not in virtual_rule.get("query_type", []):
         raise ValueError(f"当前 WARP 分流无法发布 {wanted} 地址。")
     # TUN 入站和 WireGuard 出站使用同一地址族，让客户端直接选择可用的虚拟地址。
     dns_rules.insert(0, {"inbound": "split", "domain_suffix": targets, "query_type": [suppressed],
@@ -1593,39 +1843,39 @@ def gemini_resolver(cfg, selected, family_path):
     rules = cfg["route"]["rules"]
     for i, rule in enumerate(rules):
         if rule.get("action") == "resolve" and "domain_suffix" in rule:
+            gemini_rule = {"domain_suffix": targets, "action": "resolve",
+                           "server": rule.get("server", "real"), "strategy": family + "_only"}
             rules[i:i] = [
-                dict(rule, domain_suffix=targets, strategy=family + "_only"),
+                gemini_rule,
                 {"domain_suffix": targets, "action": "route", "outbound": "warp"},
             ]
             return
     raise ValueError("现有 WARP 配置缺少域名解析规则，请检查配置后重试。")
 
 
-def render(template, policy, dest, family_path=None):
+def render(template, policy, dest, family_path=None, egress_path=None):
     with open(template, encoding="utf-8") as f:
         cfg = json.load(f)
     if os.path.isfile(policy):
         selected = sorted(names(policy))
     else:
-        selected = sorted(set(cfg["dns"]["rules"][0]["domain_suffix"]))
+        virtual_rule = next((r for r in cfg["dns"]["rules"] if r.get("server") == "virtual"), None)
+        selected = sorted(set(virtual_rule["domain_suffix"])) if virtual_rule and "domain_suffix" in virtual_rule else []
     for peer in cfg["endpoints"][0]["peers"]:
         host = peer["address"].rstrip(".").lower()
         if any(host == d or host.endswith("." + d) for d in selected):
             raise ValueError("清单覆盖了 WireGuard 服务器域名，无法通过原生 DNS 建立隧道：" + host)
-    for section in ("dns", "route"):
-        rules = cfg[section]["rules"]
-        if selected:
-            for rule in rules:
-                if "domain_suffix" in rule:
-                    rule["domain_suffix"] = selected
-        else:
-            cfg[section]["rules"] = [] if section == "dns" else [{"action": "reject"}]
     if selected:
+        eff_family, families = effective_egress_family(cfg, dest, egress_path)
+        apply_egress_family(cfg, selected, eff_family, families)
         gemini_resolver(cfg, selected, family_path)
         trace_address = next(s["server"] for s in cfg["dns"]["servers"] if s["tag"] == "real")
         cfg["route"]["rules"].insert(0, {
             "inbound": "split", "network": "tcp", "ip_cidr": "198.18.240.3/32", "port": 443,
             "action": "route", "outbound": "warp", "override_address": trace_address})
+    else:
+        cfg["dns"]["rules"] = []
+        cfg["route"]["rules"] = [{"action": "reject"}]
     out = Path(dest)
     atomic(out / "config.json", json.dumps(cfg))
     atomic(out / "domains", "".join(d + "\n" for d in selected))
@@ -1779,6 +2029,25 @@ def edit(action, current, args):
         raise ValueError("用法：domains list | match 域名… | preset 预设名 | add 域名… | remove 域名… | replace 旧域名 新域名 | import 文件 | reset")
     return selected
 
+def fallback_family(action, value=None):
+    state = Path("fallback-family")
+    if action == "clear-fallback-family":
+        if state.is_file():
+            state.unlink()
+        return
+    if not Path("base.json").is_file():
+        return
+    template = json.loads(Path("base.json").read_text(encoding="utf-8"))
+    ident = tunnel_identity(template)
+    if not ident:
+        return
+    endpoint = template["endpoints"][0]
+    families = {ip_interface(a).version for a in endpoint["address"]}
+    families &= {ip_network(net).version for peer in endpoint["peers"] for net in peer["allowed_ips"]}
+    if value not in ("ipv4", "ipv6") or int(value[-1]) not in families:
+        return
+    atomic(state, json.dumps([ident, value]))
+
 try:
     action, *args = sys.argv[1:]
     if action == "render":
@@ -1791,6 +2060,10 @@ try:
         check_resolved_domains(*args)
     elif action in ("next-port", "apply-port"):
         fallback_port(action)
+    elif action == "set-fallback-family":
+        fallback_family(action, args[0] if args else None)
+    elif action == "clear-fallback-family":
+        fallback_family(action)
     elif action == "resolve-endpoints":
         resolve_endpoints(*args)
     elif action == "match":
@@ -1859,7 +2132,8 @@ PY
 
 warp_edit_domains() (
     local action=${1:-list} work binary active=false had_previous=false
-    local changed="$WARP_LIST" domains="$WARP_LIST" family="$WARP_GEMINI_FAMILY" label="域名清单" previous="原清单"
+    local changed="$WARP_LIST" domains="$WARP_LIST" family="$WARP_GEMINI_FAMILY" egress="$WARP_EGRESS_FAMILY"
+    local label="域名清单" previous="原清单"
     if (( $# )); then shift; fi
     if [[ "$action" == list || "$action" == match ]]; then
         set -o pipefail
@@ -1878,6 +2152,30 @@ warp_edit_domains() (
             label="Gemini 出口地址族"
             previous="原设置"
             ;;
+        egress-family)
+            if [[ $# == 0 ]]; then
+                local cur_egress auto_note=""
+                cur_egress=$(cat "$egress" 2>/dev/null || printf auto)
+                if [[ "$cur_egress" == auto && -f "$WARP_DIR/fallback-family" ]]; then
+                    auto_note=$(python3 -I - "$WARP_DIR/fallback-family" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    _, fam = json.loads(open(sys.argv[1]).read())
+    if fam in ("ipv4", "ipv6"):
+        print(f"（当前自愈收敛为 {fam}）")
+except Exception:
+    pass
+PY
+                    )
+                fi
+                printf 'WARP 全局出口地址族：%s%s\n' "$cur_egress" "$auto_note"
+                return 0
+            fi
+            [[ $# == 1 && "$1" =~ ^(auto|ipv4|ipv6)$ ]] || { echo '用法：warp egress-family [auto|ipv4|ipv6]' >&2; return 2; }
+            changed="$egress"
+            label="WARP 全局出口地址族"
+            previous="原设置"
+            ;;
         *) echo "用法：domains {list|match|preset|add|remove|replace|import|reset}" >&2; return 2 ;;
     esac
     umask 077
@@ -1889,6 +2187,13 @@ warp_edit_domains() (
         printf '%s\n' "$1" > "$work/next" || return 1
         domains="$work/current"
         family="$work/next"
+    elif [[ "$action" == egress-family ]]; then
+        printf '%s\n' "$1" > "$work/next" || return 1
+        domains="$work/current"
+        egress="$work/next"
+        if [[ -d "$WARP_DIR" && "$1" == auto ]]; then
+            rm -f -- "$WARP_DIR/fallback-family" 2>/dev/null || true
+        fi
     elif { [[ "$action" == reset && $# == 0 ]] || [[ "$action" == preset && $# == 1 && "$1" == google-full ]]; }; then
         warp_domains > "$work/defaults" || return 1
         python3 -I - list "$work/defaults" < <(warp_policy_tool) > "$work/next" || return 1
@@ -1899,7 +2204,7 @@ warp_edit_domains() (
     fi
     local self_dom
     self_dom=$(get_domain 2>/dev/null | tr 'A-Z' 'a-z' || true)
-    if [[ "$action" != gemini-family && -n "$self_dom" && "$self_dom" != "your.domain.com" && "$self_dom" != *.invalid ]] &&
+    if [[ "$action" != gemini-family && "$action" != egress-family && -n "$self_dom" && "$self_dom" != "your.domain.com" && "$self_dom" != *.invalid ]] &&
         awk -v host="$self_dom" '{for (i=1; i<=NF; i++) {s="." $i; if (host==$i || (length(host)>length(s) && substr(host,length(host)-length(s)+1)==s)) found=1}} END {exit !found}' "$domains"; then
         echo "提示：分流清单覆盖了本机节点/站点域名 $self_dom，本机按域名访问自身时也会经由 WARP。" >&2
     fi
@@ -1909,7 +2214,7 @@ warp_edit_domains() (
             { echo "分流服务未完成安装或由其他程序管理，请先检查状态。" >&2; return 1; }
         warp_prepare_policy || return 1
         binary=$(warp_runtime_binary) || return 1
-        python3 -I "$WARP_DIR/policy.py" render "$WARP_DIR/base.json" "$domains" "$work" "$family" &&
+        python3 -I "$WARP_DIR/policy.py" render "$WARP_DIR/base.json" "$domains" "$work" "$family" "$egress" &&
             (cd "$work" && "$binary" check -c config.json) || return 1
         if systemctl is-active --quiet "$WARP_UNIT"; then
             if cmp -s "$work/domains" "$WARP_DIR/domains" && python3 -I "$WARP_DIR/policy.py" same-rules "$work/config.json" "$WARP_DIR/config.json"; then
@@ -2055,13 +2360,19 @@ PY
 }
 
 warp_target_alive() {
-    local host family result
-    for host in www.google.com www.youtube.com; do
+    local host path expect family result
+    for host in www.google.com www.youtube.com gemini.google.com aistudio.google.com; do
         warp_domain_selected "$host" || continue
+        path="/generate_204"
+        expect="204"
+        if [[ "$host" == gemini.google.com || "$host" == aistudio.google.com ]]; then
+            path="/"
+            expect="(200|301|302)"
+        fi
         for family in -4 -6; do
             if result=$(curl -q --noproxy '*' "$family" -sS --max-time 4 -o /dev/null \
-                    -w '%{http_code} %{remote_ip}' "https://$host/generate_204" 2>/dev/null) &&
-                    [[ "$result" =~ ^204[[:space:]](198\.18\.24[89]\.|198\.18\.25[0-5]\.|fd42:6275:6473:1:) ]]; then
+                    -w '%{http_code} %{remote_ip}' "https://${host}${path}" 2>/dev/null) &&
+                    [[ "$result" =~ ^${expect}[[:space:]](198\.18\.24[89]\.|198\.18\.25[0-5]\.|fd42:6275:6473:1:) ]]; then
                 echo "Trace 暂时失败，$host 分流连接可用，本轮保留当前会话。" >&2
                 return 0
             fi
@@ -2081,11 +2392,11 @@ for ((i=0; i<100; i++)); do
     ip -o link show up dev "$link" 2>/dev/null | grep -q . && break
     sleep 0.1
 done
-ip route add 198.18.240.2/32 dev "$link"
-ip route add 198.18.240.3/32 dev "$link"
-ip route add 198.18.248.0/21 dev "$link"
+ip route replace 198.18.240.2/32 dev "$link"
+ip route replace 198.18.240.3/32 dev "$link"
+ip route replace 198.18.248.0/21 dev "$link"
 if grep -Fq 'fd42:6275:6473::1/128' config.json; then
-    ip -6 route add fd42:6275:6473:1::/96 dev "$link"
+    ip -6 route replace fd42:6275:6473:1::/96 dev "$link"
 fi
 resolvectl default-route "$link" no
 resolvectl dns "$link" 198.18.240.2
@@ -2149,13 +2460,37 @@ probe() {
         -fsS --max-time 8 https://one.one.one.one/cdn-cgi/trace 2>/dev/null |
         tr -d '\r' | grep -Eq '^warp=(on|plus)$'
 }
-if probe; then rm -f -- "$stamp"; warp_target_check; exit $?; fi
-sleep 5
-if probe; then rm -f -- "$stamp"; warp_target_check; exit $?; fi
-if warp_target_alive; then rm -f -- "$stamp"; exit 0; fi
+TARGET_V4_OK=0; TARGET_V4_FAIL=0; TARGET_V6_OK=0; TARGET_V6_FAIL=0
+check_targets() {
+    local rep rc=0
+    rep=$(mktemp /run/buds-warp-target.XXXXXX 2>/dev/null || echo "")
+    WARP_TARGET_REPORT="$rep" warp_target_check || rc=$?
+    TARGET_V4_OK=0; TARGET_V4_FAIL=0; TARGET_V6_OK=0; TARGET_V6_FAIL=0
+    if [[ -n "$rep" && -f "$rep" ]]; then
+        read -r TARGET_V4_OK TARGET_V4_FAIL TARGET_V6_OK TARGET_V6_FAIL < "$rep" || true
+        rm -f -- "$rep"
+    fi
+    return "$rc"
+}
+tunnel_ok=false
+if probe; then
+    tunnel_ok=true
+else
+    sleep 5
+    if probe; then tunnel_ok=true; fi
+fi
+if [[ "$tunnel_ok" == true ]]; then
+    if check_targets; then
+        rm -f -- "$stamp"
+        exit 0
+    fi
+elif warp_target_alive; then
+    rm -f -- "$stamp"
+    exit 0
+fi
 # 本机原生网络也故障时，重启 WARP 无法修复底层连接。
 if ! curl -q --noproxy '*' --resolve one.one.one.one:443:1.1.1.1 -fsS --max-time 8 \
-        https://one.one.one.one/cdn-cgi/trace -o /dev/null; then
+        https://one.one.one.one/cdn-cgi/trace -o /dev/null 2>/dev/null; then
     rm -f -- "$stamp"
     echo "原生网络对照探测也失败，本轮保留当前会话。" >&2
     exit 1
@@ -2172,8 +2507,16 @@ if [[ -z "$invocation" || "$invocation" != "$previous" || ! "$last" =~ ^[0-9]{1,
 fi
 (( now - last >= 180 )) || exit 1
 rm -f -- "$stamp"
-python3 -I policy.py next-port || true
-echo "同一会话跨两轮检测失败，原生网络正常，正在恢复 WARP。" >&2
+if [[ "$tunnel_ok" == true ]] && (( TARGET_V6_OK > 0 && TARGET_V6_FAIL == 0 && TARGET_V4_FAIL > 0 )); then
+    python3 -I policy.py set-fallback-family ipv6 || python3 -I policy.py next-port || true
+    echo "同一会话跨两轮 IPv4 分流超时，IPv6 正常，自动收敛至 IPv6 出口。" >&2
+elif [[ "$tunnel_ok" == true ]] && (( TARGET_V4_OK > 0 && TARGET_V4_FAIL == 0 && TARGET_V6_FAIL > 0 )); then
+    python3 -I policy.py set-fallback-family ipv4 || python3 -I policy.py next-port || true
+    echo "同一会话跨两轮 IPv6 分流超时，IPv4 正常，自动收敛至 IPv4 出口。" >&2
+else
+    python3 -I policy.py next-port || true
+    echo "同一会话跨两轮检测失败，原生网络正常，正在恢复 WARP。" >&2
+fi
 if ! systemctl restart "$unit"; then
     systemctl reset-failed "$unit" 2>/dev/null || true
     systemctl start "$unit" || { echo "分流服务重启后仍失败，请查看 journalctl -u $unit。" >&2; exit 1; }
@@ -2321,9 +2664,14 @@ warp_preflight_file() {
     printf '#!/usr/bin/env bash\nset -eu\n'
     declare -f warp_check_stub warp_check_routes
     cat <<'PREFLIGHT'
+if ip link show dev buds-warp0 >/dev/null 2>&1 &&
+    ! ip -o link show up dev buds-warp0 2>/dev/null | grep -q . &&
+    ip -o -4 addr show dev buds-warp0 2>/dev/null | grep -q '198\.18\.240\.1/32'; then
+    ip link delete dev buds-warp0 2>/dev/null || true
+fi
 warp_check_stub
 warp_check_routes
-python3 -I policy.py render base.json ../warp-domains . ../warp-gemini-family
+python3 -I policy.py render base.json ../warp-domains . ../warp-gemini-family ../warp-egress-family
 python3 -I policy.py resolve-endpoints config.json
 python3 -I policy.py apply-port
 if [[ -s domains ]]; then
@@ -2372,7 +2720,7 @@ warp_doctor() (
         trap 'rm -rf -- "$work"' EXIT
         if warp_domains > "$work/default-domains" &&
             warp_config "$profile" "$work/default-domains" "$version" > "$work/base.json" &&
-            python3 -I -c "$(warp_policy_tool)" render "$work/base.json" "$WARP_LIST" "$work" "$WARP_GEMINI_FAMILY" &&
+            python3 -I -c "$(warp_policy_tool)" render "$work/base.json" "$WARP_LIST" "$work" "$WARP_GEMINI_FAMILY" "$WARP_EGRESS_FAMILY" &&
             (cd "$work" && "$binary" check -c config.json); then
             echo "配置校验通过。"
         else
@@ -2433,9 +2781,23 @@ PY
 }
 
 warp_target_check() {
-    local host family code rc result=0 records ip endpoint
+    local host family code rc result=0 records ip endpoint path expect label
+    local v4_ok=0 v4_fail=0 v6_ok=0 v6_fail=0
+    local -a targets=()
     for host in www.google.com www.youtube.com; do
-        warp_domain_selected "$host" || continue
+        warp_domain_selected "$host" && targets+=("$host|/generate_204|^204$|HTTPS 204")
+    done
+    if (( ${#targets[@]} == 0 )); then
+        for host in aistudio.google.com chatgpt.com claude.ai; do
+            if warp_domain_selected "$host"; then
+                targets+=("$host|/|^([23][0-9][0-9])$|HTTPS 连通")
+                break
+            fi
+        done
+    fi
+    local spec
+    for spec in ${targets[@]+"${targets[@]}"}; do
+        IFS='|' read -r host path expect label <<< "$spec"
         records=$(python3 -I - "$host" <<'PY'
 import ipaddress
 import socket
@@ -2456,12 +2818,14 @@ PY
             for attempt in 1 2; do
                 rc=0
                 code=$(curl -q --noproxy '*' "-$family" --resolve "$host:443:$endpoint" \
-                        -sS --max-time 12 -o /dev/null -w '%{http_code} %{time_total}' "https://$host/generate_204") || rc=$?
-                if (( rc == 0 )) && [[ "${code%% *}" == 204 ]]; then
+                        -sS --connect-timeout 5 --max-time 8 -o /dev/null -w '%{http_code} %{time_total}' \
+                        "https://${host}${path}" 2>/dev/null) || rc=$?
+                if (( rc == 0 )) && [[ "${code%% *}" =~ $expect ]]; then
+                    if [[ "$family" == 6 ]]; then v6_ok=$((v6_ok + 1)); else v4_ok=$((v4_ok + 1)); fi
                     if [[ "$attempt" == 1 ]]; then
-                        echo "$host IPv$family HTTPS 204（首次成功，耗时 ${code#* } 秒）"
+                        echo "$host IPv$family $label（首次成功，耗时 ${code#* } 秒）"
                     else
-                        echo "$host IPv$family HTTPS 204（${first_note:-首次失败}后第 2 次重试成功，耗时 ${code#* } 秒）"
+                        echo "$host IPv$family $label（${first_note:-首次失败}后第 2 次重试成功，耗时 ${code#* } 秒）"
                     fi
                     break
                 fi
@@ -2470,11 +2834,15 @@ PY
                     echo "$host IPv$family 业务探测失败（第 1 次${first_note:+超时}，HTTP 和耗时：${code:-000}），准备复测…" >&2
                 else
                     echo "$host IPv$family 业务探测失败（连续 2 次失败，HTTP 和耗时：${code:-000}），请核对该地址族的分流出口。" >&2
+                    if [[ "$family" == 6 ]]; then v6_fail=$((v6_fail + 1)); else v4_fail=$((v4_fail + 1)); fi
                     result=1
                 fi
             done
         done <<< "$records"
     done
+    if [[ -n "${WARP_TARGET_REPORT:-}" ]]; then
+        printf '%s %s %s %s\n' "$v4_ok" "$v4_fail" "$v6_ok" "$v6_fail" > "$WARP_TARGET_REPORT" 2>/dev/null || true
+    fi
     return "$result"
 }
 
@@ -2497,7 +2865,7 @@ warp_remove() {
         if [[ "$link" -ef "$WARP_DIR/$name" ]]; then rm -f -- "$link" || return 1; fi
     done
     rm -f -- /run/buds-warp-watch.failure || return 1
-    rm -f -- "$WARP_DIR"/{domains,config.json,base.json,policy.py,preflight,link-up,healthcheck,fakeip.db,fallback-port} \
+    rm -f -- "$WARP_DIR"/{domains,config.json,base.json,policy.py,preflight,link-up,healthcheck,fakeip.db,fallback-port,fallback-family} \
         "$WARP_DIR/$WARP_UNIT" "$WARP_DIR/$WARP_WATCH" "$WARP_DIR/$WARP_TIMER" || return 1
     rm -f -- "$WARP_DIR/.buds-managed" || return 1
     if ! rmdir -- "$WARP_DIR"; then
@@ -2618,11 +2986,11 @@ warp_manage() (
         systemctl status "$WARP_UNIT" --no-pager
         return
     fi
-    if [[ "$action" == domains || "$action" == gemini-family ]]; then
+    if [[ "$action" == domains || "$action" == gemini-family || "$action" == egress-family ]]; then
         shift
         exec 9>/run/buds-warp-split.lock && flock -x 9 || return 1
-        if [[ "$action" == gemini-family ]]; then
-            warp_edit_domains gemini-family "$@"
+        if [[ "$action" == gemini-family || "$action" == egress-family ]]; then
+            warp_edit_domains "$action" "$@"
             return
         fi
         warp_edit_domains "$@"
@@ -2656,6 +3024,9 @@ warp_manage() (
                     "$WARP_DIR/$WARP_UNIT" -ef "/etc/systemd/system/$WARP_UNIT" ]] ||
                     { echo "无法确认 WARP 服务归属，已停止修复。" >&2; return 1; }
                 warp_prepare_policy || return 1
+                if [[ -f "$CONFIG_FILE" ]] && command -v python3 >/dev/null 2>&1; then
+                    nodes_tool reserve-ports >/dev/null 2>&1 || true
+                fi
             fi
             # 服务未运行（含重启限额停住）：清除状态后启动，启动过程由 link-up 验证隧道。
             if ! systemctl is-active --quiet "$WARP_UNIT"; then
@@ -2665,6 +3036,18 @@ warp_manage() (
                     echo "WARP 服务启动失败。请用 buds hy2 warp status 查看状态和启动日志。" >&2
                     return 1
                 }
+            elif [[ "$action" == repair && -f "$WARP_DIR/base.json" ]] && grep -Fq '"endpoints"' "$WARP_DIR/base.json" 2>/dev/null; then
+                # 若脚本升级后双栈选路规则与当前运行中的 config.json 不一致，先平滑重载使新选路规则生效。
+                local render_tmp
+                render_tmp=$(mktemp -d "${WARP_DIR}.check.XXXXXX" 2>/dev/null || echo "")
+                if [[ -n "$render_tmp" ]]; then
+                    if python3 -I "$WARP_DIR/policy.py" render "$WARP_DIR/base.json" "$WARP_LIST" "$render_tmp" "$WARP_GEMINI_FAMILY" "$WARP_EGRESS_FAMILY" 2>/dev/null &&
+                        ! python3 -I "$WARP_DIR/policy.py" same-rules "$render_tmp/config.json" "$WARP_DIR/config.json" 2>/dev/null; then
+                        echo "检测到分流选路规则已升级，正在重载 WARP 使新版双栈策略生效…"
+                        systemctl restart "$WARP_UNIT" || { rm -rf -- "$render_tmp"; return 1; }
+                    fi
+                    rm -rf -- "$render_tmp"
+                fi
             fi
             if [[ -s "$WARP_DIR/domains" ]] && ! grep -Fq '"198.18.240.3/32"' "$WARP_DIR/config.json"; then
                 if [[ "$action" == check ]]; then
@@ -2676,37 +3059,100 @@ warp_manage() (
                     { echo "重载后仍缺少探针，请核对托管配置。" >&2; return 1; }
             fi
             local failed=0 st_tunnel="通过" st_routes="通过" st_trace="通过" st_target="通过" st_gemini="跳过"
+            local rep_file="" v4_ok=0 v4_fail=0 v6_ok=0 v6_fail=0 healed_note=""
             if ! warp_tunnel_probe; then
                 if [[ "$action" == repair ]]; then
                     sleep 2
                     if ! warp_tunnel_probe; then
-                        echo "两次 WARP 探测失败，按修复请求重新握手。" >&2
+                        echo "两次 WARP 探测失败，按修复请求切换备用端口并重新握手。" >&2
                         (cd "$WARP_DIR" && python3 -I policy.py next-port) || return 1
                         systemctl restart "$WARP_UNIT" && warp_tunnel_probe || return 1
+                        healed_note="已轮换端口并重建会话"
                     fi
                 else
                     failed=1; st_tunnel="失败"
                 fi
             fi
-            warp_verify routes-only || { failed=1; st_routes="失败"; }
+            if ! warp_verify routes-only; then
+                if [[ "$action" == repair && -f "$WARP_DIR/link-up" ]]; then
+                    echo "检测到内核路由或 systemd-resolved 路由域缺失，正在无中断重挂载分流路由…" >&2
+                    (cd "$WARP_DIR" && bash link-up) >/dev/null 2>&1 || systemctl restart "$WARP_UNIT" || true
+                    warp_verify routes-only || { failed=1; st_routes="失败"; }
+                    [[ "$st_routes" == "通过" ]] && healed_note="${healed_note:+$healed_note；}已自动修复系统路由与解析域"
+                else
+                    failed=1; st_routes="失败"
+                fi
+            fi
             warp_trace || { failed=1; st_trace="失败"; }
-            warp_target_check || { failed=1; st_target="失败"; }
+            rep_file=$(mktemp "${WARP_DIR}.target.XXXXXX" 2>/dev/null || echo "")
+            if ! WARP_TARGET_REPORT="$rep_file" warp_target_check; then
+                if [[ -n "$rep_file" && -f "$rep_file" ]]; then
+                    read -r v4_ok v4_fail v6_ok v6_fail < "$rep_file" || true
+                fi
+                if [[ "$action" == repair ]]; then
+                    echo "检测到目标业务分流异常，正在自动轮换 WARP 端口并重建会话复测…" >&2
+                    (cd "$WARP_DIR" && python3 -I policy.py next-port) || true
+                    if systemctl restart "$WARP_UNIT"; then
+                        resolvectl flush-caches 2>/dev/null || true
+                        v4_ok=0; v4_fail=0; v6_ok=0; v6_fail=0
+                        if WARP_TARGET_REPORT="$rep_file" warp_target_check; then
+                            healed_note="${healed_note:+$healed_note；}已重建会话恢复双栈业务连通"
+                        else
+                            if [[ -n "$rep_file" && -f "$rep_file" ]]; then
+                                read -r v4_ok v4_fail v6_ok v6_fail < "$rep_file" || true
+                            fi
+                            local target_fam=""
+                            if (( v6_ok > 0 && v6_fail == 0 && v4_fail > 0 )); then
+                                target_fam="ipv6"
+                            elif (( v4_ok > 0 && v4_fail == 0 && v6_fail > 0 )); then
+                                target_fam="ipv4"
+                            fi
+                            if [[ -n "$target_fam" ]] && (cd "$WARP_DIR" && python3 -I policy.py set-fallback-family "$target_fam") &&
+                                systemctl restart "$WARP_UNIT"; then
+                                resolvectl flush-caches 2>/dev/null || true
+                                echo "检测到当前 WARP 隧道单栈阻塞，已自动将分流收敛至健康的 ${target_fam^^} 出口并复测…" >&2
+                                if WARP_TARGET_REPORT="$rep_file" warp_target_check; then
+                                    st_routes="通过"; st_trace="通过"
+                                    warp_verify routes-only >/dev/null 2>&1 || { failed=1; st_routes="失败"; }
+                                    warp_trace >/dev/null 2>&1 || { failed=1; st_trace="失败"; }
+                                    healed_note="${healed_note:+$healed_note；}已自动收敛至健康 ${target_fam^^} 出口"
+                                else
+                                    failed=1; st_target="失败"
+                                fi
+                            else
+                                failed=1; st_target="失败"
+                            fi
+                        fi
+                    else
+                        failed=1; st_target="失败"
+                    fi
+                else
+                    failed=1; st_target="失败"
+                fi
+            fi
+            [[ -z "$rep_file" ]] || rm -f -- "$rep_file"
             if [[ -s "$WARP_DIR/domains" ]]; then
                 st_gemini="通过"
                 warp_gemini_check || { failed=1; st_gemini="失败"; }
                 printf '诊断汇总 → WARP隧道:%s · 系统选路:%s · 原生对照:%s · Google/YouTube:%s · Gemini:%s\n' \
                     "$st_tunnel" "$st_routes" "$st_trace" "$st_target" "$st_gemini"
                 if (( failed == 0 )); then
-                    echo "分流规则和抽查的出口连通（如需验证真实 HY2 节点握手与分流，可运行 buds hy2 verify）。"
+                    if [[ -n "$healed_note" ]]; then
+                        echo "✔ 自愈修复已完成（${healed_note}），所有启用分流出口均已连通。"
+                    else
+                        echo "分流规则和抽查的出口连通（如需验证真实 HY2 节点握手与分流，可运行 buds hy2 verify）。"
+                    fi
+                elif [[ "$action" == repair ]]; then
+                    echo "自动修复已尝试重建会话与切换出口，但仍有环节异常（见上方分段定位）；请检查宿主机 UDP 出站或用 buds hy2 warp setup --new-profile 更换凭据。" >&2
                 else
-                    echo "部分环节异常（见上方分段结果），未重启运行中服务。" >&2
+                    echo "部分环节异常（见上方分段结果），检测模式未重启运行中服务；可执行 buds hy2 warp repair（或 B → 14）自动自愈修复。" >&2
                 fi
             else
                 echo "域名清单为空，当前流量使用原有出口。"
             fi
             return "$failed" ;;
         enable) ;;
-        *) echo "用法：buds hy2 warp {doctor|setup [--new-profile|--managed-core]|dns-switch|dns-restore|enable [配置路径]|status|check|refresh|repair|disable|domains|gemini-family [auto|ipv4|ipv6]}"; return 2 ;;
+        *) echo "用法：buds hy2 warp {doctor|setup [--new-profile|--managed-core]|dns-switch|dns-restore|enable [配置路径]|status|check|refresh|repair|disable|domains|gemini-family [auto|ipv4|ipv6]|egress-family [auto|ipv4|ipv6]}"; return 2 ;;
     esac
     if [[ -d "$WARP_DIR" ]]; then
         systemctl is-active --quiet "$WARP_UNIT" && { echo "WARP 分流已启用。"; return 0; }
@@ -4228,14 +4674,25 @@ uninstall() (
         if [[ -d "$CONFIG_DIR" ]] && ! rmdir -- "$CONFIG_DIR"; then echo "已保留 $CONFIG_DIR 中的其他文件。"; fi
         local hook=/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh
         if cert_hook_kind "$hook" >/dev/null; then rm -f -- "$hook" || return 1; fi
-        local cf_secret
+        local cf_secret purge_secrets=false
+        local -a retained_secrets=()
+        [[ "${1:-}" == "--purge-secrets" || "${2:-}" == "--purge-secrets" ]] && purge_secrets=true
         for cf_secret in /etc/letsencrypt/.secrets/buds-hy2-cloudflare-*.ini; do
             [[ -f "$cf_secret" && ! -L "$cf_secret" ]] || continue
-            if ! grep -RFqs -- "$cf_secret" /etc/letsencrypt/renewal 2>/dev/null; then
+            if [[ "$purge_secrets" == true ]] || ! grep -RFqs -- "$cf_secret" /etc/letsencrypt/renewal 2>/dev/null; then
                 rm -f -- "$cf_secret" || true
+            else
+                retained_secrets+=("$cf_secret")
             fi
         done
         rmdir /etc/letsencrypt/.secrets 2>/dev/null || true
+        if (( ${#retained_secrets[@]} > 0 )); then
+            echo -e "  ${C_AMBER}⚠ 安全提示：以下 Cloudflare DNS-01 凭据仍被 /etc/letsencrypt/renewal/ 续签配置引用，为避免破坏同机证书续签已默认保留：${C_RESET}"
+            for cf_secret in "${retained_secrets[@]}"; do
+                echo "    - $cf_secret"
+            done
+            echo "    若确认无其他服务共用该证书，可手动删除凭据（rm -f 上述文件）并在 Cloudflare 控制台吊销对应 API 令牌。"
+        fi
         local tuning=/etc/sysctl.d/99-hysteria-performance.conf sum
         if [[ -f "$tuning" && ! -L "$tuning" ]]; then
             sum=$(openssl dgst -sha256 "$tuning") || return 1
@@ -4299,7 +4756,7 @@ update_script() (
 check_remote_version() { update_script menu; }
 
 rollback_script() (
-    local prev="${BUDS_CLI}.previous" target_dir work prev_ver cur_ver
+    local prev="${BUDS_CLI}.previous" target_dir work prev_ver cur_ver cron_job paused_note=""
     target_dir=$(dirname "$BUDS_CLI") || return 1
     if command -v flock >/dev/null 2>&1; then
         exec 8>/run/buds-hy2-update.lock && flock -x 8 || return 1
@@ -4310,10 +4767,27 @@ rollback_script() (
     prev_ver=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$prev" | head -1)
     cur_ver=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$BUDS_CLI" | head -1)
     [[ -n "$prev_ver" ]] || prev_ver="previous"
-    # 先暂停自动更新，防止下一整点再次拉取故障的 main 分支覆盖回退结果。
-    if ! auto_update disable; then
-        echo "自动更新定时任务未能暂停，为避免下一小时被再次覆盖，已中止回退，请检查定时器配置。" >&2
-        return 1
+    # 幂等保护：若当前脚本已与备份完全一致，不再重复覆盖 buds.rolled-back 故障样本。
+    if cmp -s "$prev" "$BUDS_CLI"; then
+        echo "当前管理脚本已是备份版本 v${prev_ver}，无需重复回退（故障样本保留在 ${BUDS_CLI}.rolled-back）。"
+        return 0
+    fi
+    # 优先用标准方式清理托管定时器；若管理员改过定时周期或跨版本模板不同，仅停用定时器而不删改定制文件，绝不阻断紧急回退。
+    if auto_update disable 2>/dev/null; then
+        paused_note="已同时暂停每小时自动更新。"
+    else
+        if has_systemd; then
+            systemctl disable --now buds-hy2-update.timer 2>/dev/null || systemctl stop buds-hy2-update.timer 2>/dev/null || true
+            paused_note="检测到定制或跨版本的自动更新单元，已停用 buds-hy2-update.timer 并保留原单元文件。"
+        else
+            for cron_job in /etc/periodic/hourly/buds-hy2-update /etc/cron.hourly/buds-hy2-update; do
+                if [[ -f "$cron_job" && ! -L "$cron_job" ]]; then
+                    chmod a-x "$cron_job" 2>/dev/null || true
+                    paused_note="检测到定制每小时更新任务 ($cron_job)，已取消可执行位暂停运行并保留原文件。"
+                fi
+            done
+        fi
+        [[ -n "$paused_note" ]] || paused_note="请手动确认自动更新定时任务已暂停，避免再次拉取异常版本。"
     fi
     work=$(mktemp -d "$target_dir/.buds_rollback.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
@@ -4323,12 +4797,100 @@ rollback_script() (
         mv -fT -- "$work/failed" "${BUDS_CLI}.rolled-back" || return 1
     ensure_hy2_alias || true
     echo "已将管理脚本从 v${cur_ver:-unknown} 回退至 v${prev_ver}（运行中的 HY2 与 WARP 服务未重启、连接不断开）。"
-    echo "已同时暂停每小时自动更新。待仓库修复并通过测试后，可执行 buds hy2 update && buds hy2 auto-update enable 恢复跟随 main。"
+    echo "${paused_note}待仓库修复并通过测试后，可执行 buds hy2 update && buds hy2 auto-update enable 恢复跟随 main。"
 )
+
+check_node_hopping_and_firewall() {
+    local listen=$1 hop_start hop_end
+    if [[ "$listen" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        hop_start=${BASH_REMATCH[1]}
+        hop_end=${BASH_REMATCH[2]}
+        if (( hop_end > hop_start )) && command -v python3 >/dev/null 2>&1 && { command -v nft >/dev/null 2>&1 || command -v iptables-save >/dev/null 2>&1; }; then
+            if ! python3 -I - "$hop_start" "$hop_end" <<'PY' 2>/dev/null
+import json, re, shutil, subprocess, sys
+start, end = int(sys.argv[1]), int(sys.argv[2])
+need_lo = start + 1
+def run(*cmd):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
+def nft_spans(val):
+    if isinstance(val, int):
+        yield val, val
+    elif isinstance(val, dict) and "range" in val and len(val["range"]) == 2:
+        r = val["range"]
+        if all(isinstance(x, int) for x in r):
+            yield r[0], r[1]
+    elif isinstance(val, dict) and "set" in val:
+        for x in val["set"]:
+            yield from nft_spans(x)
+covered = False
+checked = False
+if shutil.which("nft"):
+    r = run("nft", "-j", "list", "ruleset")
+    if r.returncode == 0 and r.stdout.strip():
+        checked = True
+        for item in json.loads(r.stdout).get("nftables", []):
+            rule = item.get("rule", {})
+            exprs = rule.get("expr", [])
+            if not any("redirect" in e or "dnat" in e for e in exprs):
+                continue
+            for e in exprs:
+                m = e.get("match", {})
+                if m.get("op") in ("==", "in") and m.get("left", {}).get("payload") == {"protocol": "udp", "field": "dport"}:
+                    for lo, hi in nft_spans(m.get("right")):
+                        if lo <= need_lo and hi >= end:
+                            covered = True
+for cmd in ("iptables-save", "ip6tables-save"):
+    if not covered and shutil.which(cmd):
+        r = run(cmd, "-t", "nat")
+        if r.returncode == 0:
+            checked = True
+            for line in r.stdout.splitlines():
+                if " -p udp " not in line or " ! --dport" in line:
+                    continue
+                if not re.search(r" -j (DNAT|REDIRECT|HYSTERIA-PR-[a-f0-9]+)(?: |$)", line):
+                    continue
+                m = re.search(r" --dports? ([0-9:,]+)(?: |$)", line)
+                if m:
+                    for part in m[1].split(","):
+                        a, sep, b = part.partition(":")
+                        lo, hi = (int(a or 1), int(b or 65535)) if sep else (int(a), int(a))
+                        if lo <= need_lo and hi >= end:
+                            covered = True
+sys.exit(0 if (not checked or covered) else 1)
+PY
+            then
+                echo "  [2/4] 端口跳跃转发：未在 nftables/iptables PREROUTING 中检测到覆盖 UDP $((hop_start + 1))-${hop_end} -> ${hop_start} 的重定向规则" >&2
+                return 1
+            fi
+        fi
+    fi
+    if command -v ufw >/dev/null 2>&1; then
+        local ufw_out
+        ufw_out=$(LC_ALL=C ufw status 2>/dev/null || true)
+        if [[ "$ufw_out" == *"Status: active"* ]]; then
+            local want_lo=${listen%%-*} want_hi=${listen##*-}
+            if ! awk -v wlo="$want_lo" -v whi="$want_hi" '
+                $2 == "ALLOW" && ($3 == "Anywhere" || ($3 == "IN" && $4 == "Anywhere")) {
+                    tok = $1
+                    if (tok !~ /\/udp$/) next
+                    sub(/\/udp$/, "", tok)
+                    n = split(tok, p, ":")
+                    lo = p[1] + 0; hi = (n > 1 ? p[2] + 0 : lo)
+                    if (lo <= wlo + 0 && hi >= whi + 0) { ok = 1; exit }
+                }
+                END { exit !ok }
+            ' <<< "$ufw_out"; then
+                echo "  [2/4] 本机防火墙：UFW 已启用，但未检测到放行本节点 UDP ${listen} 的入站规则" >&2
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
 
 verify_single_node() (
     local name=$1 node_dir="$CONFIG_DIR" cfg_file="$CONFIG_FILE" cli_file="$CLIENT_CONFIG_FILE"
-    local is_up=false domain listen public_ports base_port password obfs_pwd pin="" ca_line="" failed=0
+    local is_up=false domain listen listen_host public_ports base_port password obfs_pwd pin="" failed=0
     if [[ "$name" != "main" ]]; then
         [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]] || { echo "无效节点名称：$name" >&2; return 1; }
         node_dir="$CONFIG_DIR/nodes/$name"
@@ -4340,6 +4902,7 @@ verify_single_node() (
     local CONFIG_DIR="$node_dir" CONFIG_FILE="$cfg_file" CLIENT_CONFIG_FILE="$cli_file"
     domain=$(get_domain)
     listen=$(get_listen)
+    listen_host=$(get_listen_host)
     public_ports=$(get_public_ports)
     base_port=$(printf '%s' "$listen" | grep -o '^[0-9]\+' || echo "443")
     password=$(get_password)
@@ -4361,7 +4924,7 @@ verify_single_node() (
         return 1
     fi
 
-    local resolved_ip=""
+    local resolved_ip="" local_public_ip=false
     if [[ -n "$domain" && "$domain" != "your.domain.com" && "$domain" != *.invalid ]]; then
         resolved_ip=$(resolve_domain_ipv4 "$domain" || true)
         if [[ -z "$resolved_ip" ]]; then
@@ -4371,11 +4934,16 @@ verify_single_node() (
             echo "  [2/4] 入口解析：$domain -> $resolved_ip（检测到 Cloudflare 橙云代理，外部 UDP 连接将被丢弃，请改为仅 DNS）" >&2
             failed=1
         else
+            if command -v ip >/dev/null 2>&1 && ip -o -4 addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' | grep -Fxq "$resolved_ip"; then
+                local_public_ip=true
+            fi
             echo "  [2/4] 入口解析：$domain -> $resolved_ip"
         fi
     else
         echo "  [2/4] 入口解析：$domain（本地/测试域名，跳过公网 DNS 核对）"
     fi
+
+    check_node_hopping_and_firewall "$listen" || failed=1
 
     if [[ -f "$node_dir/server.crt" && -f "$node_dir/server.key" ]]; then
         local cert_pub key_pub
@@ -4414,6 +4982,21 @@ verify_single_node() (
         return 1
     fi
 
+    local dial_host="${BUDS_VERIFY_SERVER_HOST:-}"
+    if [[ -z "$dial_host" ]]; then
+        if [[ -n "$listen_host" ]]; then
+            dial_host="$listen_host"
+        elif [[ "$local_public_ip" == true ]]; then
+            dial_host="$resolved_ip"
+        elif command -v ss >/dev/null 2>&1 &&
+             ! ss -H -lun 2>/dev/null | awk -v p="$base_port" '$4 ~ "(0\\.0\\.0\\.0|\\*|127\\.0\\.0\\.1):" p "$" {ok=1} END {exit !ok}' &&
+             ss -H -lun 2>/dev/null | awk -v p="$base_port" '$4 ~ "(\\[::\\]|\\[::1\\]):" p "$" {ok=1} END {exit !ok}'; then
+            dial_host="[::1]"
+        else
+            dial_host="127.0.0.1"
+        fi
+    fi
+
     local work socks_port client_pid="" tls_block
     work=$(mktemp -d) || return 1
     trap '
@@ -4434,7 +5017,7 @@ verify_single_node() (
         fi
     fi
     {
-        printf 'server: 127.0.0.1:%s\n' "$base_port"
+        printf 'server: %s:%s\n' "$dial_host" "$base_port"
         printf 'auth: "%s"\n' "$(json_escape "$password")"
         printf 'tls:\n  sni: %s\n%s\n' "$domain" "$tls_block"
         if [[ -n "$obfs_pwd" ]]; then
@@ -4457,48 +5040,110 @@ verify_single_node() (
     done
     [[ "$ready" == true ]] || sleep 1
 
-    local direct_url="${BUDS_VERIFY_DIRECT_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
-    local split_url="${BUDS_VERIFY_SPLIT_URL:-https://www.google.com/generate_204}"
-    local trace_out trace_warp trace_loc split_out warp_active=false
-
+    local warp_active=false direct_host split_host
     if has_systemd && systemctl is-active --quiet "$WARP_UNIT" 2>/dev/null && [[ -s "$WARP_DIR/domains" ]]; then
         warp_active=true
     fi
 
+    local direct_url="${BUDS_VERIFY_DIRECT_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+    local split_url="${BUDS_VERIFY_SPLIT_URL:-}"
+    if [[ -z "$split_url" ]]; then
+        split_url="https://www.google.com/generate_204"
+        if [[ "$warp_active" == true ]] && ! warp_domain_selected www.google.com; then
+            if warp_domain_selected chatgpt.com; then split_url="https://chatgpt.com/cdn-cgi/trace"
+            elif warp_domain_selected claude.ai; then split_url="https://claude.ai/cdn-cgi/trace"
+            elif warp_domain_selected gemini.google.com; then split_url="https://gemini.google.com/app"
+            elif warp_domain_selected aistudio.google.com; then split_url="https://aistudio.google.com/"
+            fi
+        fi
+    fi
+    direct_host=$(printf '%s' "$direct_url" | sed -E 's|^[a-zA-Z]+://([^/:]+).*|\1|')
+    split_host=$(printf '%s' "$split_url" | sed -E 's|^[a-zA-Z]+://([^/:]+).*|\1|')
+
+    local trace_out trace_warp="" trace_ip="" trace_loc="" split_out
     if trace_out=$(curl -q --noproxy '' --proxy "socks5h://127.0.0.1:${socks_port}" -fsS --connect-timeout 5 --max-time 12 "$direct_url" 2>/dev/null); then
         if grep -q '^warp=' <<< "$trace_out"; then
             trace_warp=$(sed -n 's/^warp=//p' <<< "$trace_out" | tr -d '\r')
+            trace_ip=$(sed -n 's/^ip=//p' <<< "$trace_out" | tr -d '\r')
             trace_loc=$(sed -n 's/^loc=//p' <<< "$trace_out" | tr -d '\r')
-            echo "  [4/4] 真实握手与对照站：成功（经节点访问普通域名 → warp=${trace_warp}${trace_loc:+ loc=${trace_loc}}）"
+            echo "  [4/4] 真实握手与对照站：成功（经节点访问普通域名 → warp=${trace_warp}${trace_loc:+ loc=${trace_loc}}） · 入口 ${dial_host}:${base_port}"
+            if [[ "$warp_active" == true ]] && ! warp_domain_selected "$direct_host" && [[ "$trace_warp" != "off" ]]; then
+                echo "  [4/4] 对照站分流边界异常：未列入清单的普通域名 ($direct_host) 返回了 warp=${trace_warp}，请检查是否误接管全局出口" >&2
+                failed=1
+            fi
         else
-            echo "  [4/4] 真实握手与对照站：成功（返回内容：$(printf '%s' "$trace_out" | head -n 1)）"
+            echo "  [4/4] 真实握手与对照站：成功（连接 ${dial_host}:${base_port}，返回：$(printf '%s' "$trace_out" | head -n 1)）"
         fi
     else
-        echo "  [4/4] 真实握手与对照站：失败（请核对节点监听、认证/混淆或上游网络）" >&2
+        echo "  [4/4] 真实握手与对照站：失败（目标 ${dial_host}:${base_port}，请核对节点监听、认证/混淆或上游网络）" >&2
         tail -n 5 "$work/client.log" 2>/dev/null >&2 || true
         return 1
     fi
 
+    if [[ "$warp_active" == true ]]; then
+        if grep -Eq '^[[:space:]]*resolver:' "$cfg_file" 2>/dev/null; then
+            echo "  [4/4] 服务端解析器检查：$cfg_file 配置了自定义 resolver，可能绕过 127.0.0.53 系统 WARP 域名分流" >&2
+            failed=1
+        fi
+        if [[ -f /etc/resolv.conf ]] && ! warp_check_stub >/dev/null 2>&1; then
+            echo "  [4/4] 系统 DNS 存根异常：/etc/resolv.conf 未独占指向 127.0.0.53，域名分流可能被绕过" >&2
+            failed=1
+        fi
+    fi
+
+    local warp_tx_before="" warp_rx_before="" warp_tx_after="" warp_rx_after=""
+    if [[ "$warp_active" == true && -r /sys/class/net/buds-warp0/statistics/tx_packets ]]; then
+        warp_tx_before=$(< /sys/class/net/buds-warp0/statistics/tx_packets)
+        warp_rx_before=$(< /sys/class/net/buds-warp0/statistics/rx_packets)
+    fi
+
     if split_out=$(curl -q --noproxy '' --proxy "socks5h://127.0.0.1:${socks_port}" -sS --connect-timeout 5 --max-time 12 -o "$work/split.body" -w '%{http_code} %{time_total}' "$split_url" 2>/dev/null) &&
         [[ "${split_out%% *}" =~ ^(200|204|301|302)$ ]]; then
-        local split_body_hint=""
-        if [[ -s "$work/split.body" ]] && grep -q '^source=' "$work/split.body" 2>/dev/null; then
-            split_body_hint=" · $(head -n 1 "$work/split.body")"
-        elif [[ "$warp_active" == true ]]; then
-            split_body_hint=" · 服务端 WARP 域名分流已启用"
+        if [[ -n "$warp_tx_before" && -r /sys/class/net/buds-warp0/statistics/tx_packets ]]; then
+            warp_tx_after=$(< /sys/class/net/buds-warp0/statistics/tx_packets)
+            warp_rx_after=$(< /sys/class/net/buds-warp0/statistics/rx_packets)
+        fi
+        local split_body_hint="" split_warp="" split_ip=""
+        if [[ -s "$work/split.body" ]] && grep -q '^warp=' "$work/split.body" 2>/dev/null; then
+            split_warp=$(sed -n 's/^warp=//p' "$work/split.body" | tr -d '\r')
+            split_ip=$(sed -n 's/^ip=//p' "$work/split.body" | tr -d '\r')
+            split_body_hint=" · warp=${split_warp}${split_ip:+ ip=${split_ip}}"
+            if [[ "$warp_active" == true ]] && warp_domain_selected "$split_host"; then
+                if [[ ! "$split_warp" =~ ^(on|plus)$ ]] || { [[ -n "$trace_ip" && -n "$split_ip" && "$trace_ip" == "$split_ip" ]]; }; then
+                    echo "  [4/4] 分流出口核验失败：目标域名 ($split_host) 未走 WARP 隧道（返回 warp=${split_warp} ip=${split_ip:-未知}）" >&2
+                    failed=1
+                fi
+            fi
+        elif [[ -s "$work/split.body" ]] && grep -q '^source=' "$work/split.body" 2>/dev/null; then
+            split_body_hint=" · $(tr -d '\r' < "$work/split.body" | head -n 1)"
+            if [[ "$warp_active" == true ]] && warp_domain_selected "$split_host" && grep -Eq '^source=(native|direct)' "$work/split.body" 2>/dev/null; then
+                echo "  [4/4] 分流出口核验失败：目标域名 ($split_host) 落到了原生直连出口" >&2
+                failed=1
+            fi
+        elif [[ "$warp_active" == true ]] && warp_domain_selected "$split_host"; then
+            if [[ -n "$warp_tx_before" && -n "$warp_tx_after" ]]; then
+                if (( warp_tx_after > warp_tx_before && warp_rx_after > warp_rx_before )); then
+                    split_body_hint=" · 实测报文已穿过 buds-warp0 隧道 (Δtx=$((warp_tx_after - warp_tx_before)), Δrx=$((warp_rx_after - warp_rx_before)))"
+                else
+                    echo "  [4/4] 分流出口核验失败：经节点访问 $split_host 期间 buds-warp0 无流量增量，请求绕过了 WARP 分流" >&2
+                    failed=1
+                fi
+            else
+                split_body_hint=" · 服务端 WARP 域名分流运行中"
+            fi
         else
             split_body_hint=" · WARP 未启用，走原生出口"
         fi
         echo "  [4/4] 经节点按域名访问目标：HTTP ${split_out%% *}（耗时 ${split_out#* } 秒${split_body_hint}）"
     else
-        echo "  [4/4] 经节点按域名访问目标：失败（HTTP 和耗时：${split_out:-000}，请用 buds hy2 warp check 定位分流跳点）" >&2
+        echo "  [4/4] 经节点按域名访问目标：失败（HTTP 和耗时：${split_out:-000}，可执行 buds hy2 warp repair 自动修复）" >&2
         failed=1
     fi
 
     if [[ -n "${BUDS_VERIFY_IP_URL:-}" ]]; then
         local ip_out
         if ip_out=$(curl -q --noproxy '' --proxy "socks5://127.0.0.1:${socks_port}" -fsS --connect-timeout 5 --max-time 10 "$BUDS_VERIFY_IP_URL" 2>/dev/null); then
-            echo "  [4/4] 客户端预解析真实 IP 边界：$(printf '%s' "$ip_out" | head -n 1)（仅按域名提交才会命中服务端域名分流）"
+            echo "  [4/4] 客户端预解析真实 IP 边界：$(printf '%s' "$ip_out" | tr -d '\r' | head -n 1)（仅按域名提交才会命中服务端域名分流）"
         else
             echo "  [4/4] 客户端预解析真实 IP 边界探测失败" >&2
             failed=1
@@ -4513,6 +5158,11 @@ verify_single_node() (
         else
             echo "  [4/4] 开代理访问同机网站：未连通（外部直连 HTTP ${web_code:-正常}；若主机启用了 HY2 出站私网/回环隔离，请在客户端将自有网站设为直连，切勿放宽服务端出站隔离）"
         fi
+    fi
+    if [[ "$local_public_ip" != true && -n "$resolved_ip" ]]; then
+        echo "  [说明] 当前本机网卡未直接持有 $resolved_ip（NAT/端口映射环境）；云安全组与外部运营商 UDP 映射请在客户端实测。"
+    else
+        echo "  [说明] 本机 QUIC 握手与防火墙/转发规则已核验；云平台外部安全组放行状态以公网客户端连接为准。"
     fi
     return "$failed"
 )
@@ -4601,10 +5251,15 @@ auto_update() (
             rm -f "$stage"
         done
     fi
-    if has_systemd; then
-        systemctl daemon-reload || return 1
-        if [[ "$action" == enable ]]; then systemctl enable --now "$name.timer" || return 1; fi
-    fi
+        if [[ "$action" == enable ]]; then
+            for target in "${files[@]}"; do
+                [[ "$target" != "$cron" || ! -f "$target" ]] || chmod 755 "$target" || return 1
+            done
+        fi
+        if has_systemd; then
+            systemctl daemon-reload || return 1
+            if [[ "$action" == enable ]]; then systemctl enable --now "$name.timer" || return 1; fi
+        fi
 )
 
 warp_domains_menu() {
@@ -4864,7 +5519,7 @@ case "$1" in
     nodes|node) shift; nodes_manage "$@" ;;
     renew-hook) upgrade_cert_hook "${2:-}" ;;
     renew-test) renew_test ;;
-    uninstall) uninstall ;;
+    uninstall) uninstall "${2:-}" ;;
     update)
         if [[ "${2:-}" == "rollback" ]]; then rollback_script
         else update_script; fi ;;

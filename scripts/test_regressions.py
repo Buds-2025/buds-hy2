@@ -1394,6 +1394,8 @@ if normalize_ports 443 1024; then exit 9; fi
         for nginx_running in (True, False):
             self.shell(f"""
 IS_NAT=false; IS_CONTAINER=false; HAVE_CERTBOT=true; DOMAIN=node.example.com
+mkdir -p "$SANDBOX/webroot"
+curl() {{ return 7; }}
 is_nginx_running() {{ return {0 if nginx_running else 1}; }}
 is_port_80_listening() {{ return 0; }}
 find_nginx_webroot() {{ echo "$SANDBOX/webroot"; }}
@@ -2027,6 +2029,7 @@ mkdir -p "$HOOK_DIR"
 write_cert_hook "$HOOK_FILE" node.example.com
 [[ $(cert_hook_kind "$HOOK_FILE") == current ]] || exit 9
 export ACTION_FILE
+export BUDS_SSL_CA_FILE="$CONFIG_DIR/ca.crt"
 systemctl() { echo unexpected-service-action >> "$ACTION_FILE"; return 1; }
 export -f systemctl chown
 RENEWED_LINEAGE=/unrelated bash "$HOOK_FILE"
@@ -2037,7 +2040,7 @@ cmp "$CONFIG_DIR/server.crt" "$SANDBOX/signed.crt"
 """, "install.sh")
         before = [(self.config / name).read_bytes() for name in ("server.crt", "server.key")]
         shutil.copy(self.config / "ca.key", exported / "privkey.pem")
-        self.shell('export -f chown; if bash "$HOOK_FILE"; then exit 9; fi', "install.sh")
+        self.shell('export BUDS_SSL_CA_FILE="$CONFIG_DIR/ca.crt"; export -f chown; if bash "$HOOK_FILE"; then exit 9; fi', "install.sh")
         self.assertEqual(before, [(self.config / name).read_bytes() for name in ("server.crt", "server.key")])
         self.assertIn("sync_node_certificate", hook.read_text())
 
@@ -2181,6 +2184,7 @@ inspect_web_coexistence "  "
         out = self.shell(f"""
 openssl() {{ {openssl_bin} "$@"; }}
 success() {{ echo "$*"; }}
+export BUDS_SSL_CA_FILE="$CONFIG_DIR/ca.crt"
 export -f openssl chown
 IS_NAT=false; IS_CONTAINER=false; HAVE_CERTBOT=true; DOMAIN=node.example.com
 ufw() {{ echo "ufw $*" >> "$ACTION_FILE"; return 0; }}
@@ -2242,14 +2246,15 @@ issue_cloudflare_dns01_cert node.example.com <<<'{secret_token}'
         self.assertTrue(secret_file.is_file())
         self.assertIn(secret_token, secret_file.read_text())
 
-        # Custom hook preservation by default vs explicit --migrate-custom backup.
+        # Custom hook preservation by default vs explicit --migrate-custom backup (binding wildcard-site!).
         hook = self.directory / "etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh"
         hook.write_text("#!/usr/bin/env bash\necho custom-nginx-and-hy2\n")
         self.node_config()
         self.shell("if upgrade_cert_hook 2>/dev/null; then exit 9; fi\n")
         self.assertIn("custom-nginx-and-hy2", hook.read_text())
-        self.shell(f"openssl() {{ {openssl_bin} \"$@\"; }}; upgrade_cert_hook --migrate-custom\n")
-        self.assertEqual(self.shell(f"openssl() {{ {openssl_bin} \"$@\"; }}; cert_hook_kind \"$SANDBOX/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh\"\n").strip(), "current")
+        self.shell(f'export BUDS_SSL_CA_FILE="$CONFIG_DIR/ca.crt"; openssl() {{ {openssl_bin} "$@"; }}; upgrade_cert_hook --migrate-custom\n')
+        self.assertEqual(self.shell(f'openssl() {{ {openssl_bin} "$@"; }}; cert_hook_kind "$SANDBOX/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh"\n').strip(), "current")
+        self.assertEqual(self.shell("get_cert_lineage node.example.com\n").strip(), "wildcard-site")
         self.assertTrue(list(self.config.glob("hysteria-sync.sh.bak.*")))
 
     def test_warp_check_runs_all_stages_independently_and_domain_presets(self):
@@ -2369,6 +2374,292 @@ BUDS_VERIFY_IP_URL="http://198.51.100.1/ip-probe" verify_nodes all
         for action in self.actions().splitlines():
             self.assertNotIn("restart", action)
             self.assertNotIn("stop", action)
+
+    def test_adversarial_cert_trust_chain_and_certbot_0001_suffix(self):
+        self.certificates()
+        openssl_bin = shlex.quote(Path(OPENSSL).as_posix())
+        # 1. Self-signed and untrusted Staging CA certs in /etc/letsencrypt/live MUST be rejected.
+        self_dir = self.directory / "etc/letsencrypt/live/self-signed-test"
+        self_dir.mkdir(parents=True)
+        shutil.copy(self.config / "server.crt", self_dir / "fullchain.pem")
+        shutil.copy(self.config / "server.key", self_dir / "privkey.pem")
+
+        staging_dir = self.directory / "etc/letsencrypt/live/node.example.com"
+        staging_dir.mkdir(parents=True)
+        subprocess.run([OPENSSL, "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-nodes", "-days", "1", "-subj", "/CN=(STAGING) Pretend Pear X1",
+                        "-keyout", str(self.directory / "stg.key"), "-out", str(self.directory / "stg.crt")],
+                       check=True, capture_output=True)
+        subprocess.run([OPENSSL, "x509", "-req", "-in", str(self.directory / "node.csr"), "-days", "1",
+                        "-CA", str(self.directory / "stg.crt"), "-CAkey", str(self.directory / "stg.key"),
+                        "-CAcreateserial", "-out", str(self.directory / "stg-leaf.crt")],
+                       check=True, capture_output=True)
+        (staging_dir / "fullchain.pem").write_bytes(
+            (self.directory / "stg-leaf.crt").read_bytes() + (self.directory / "stg.crt").read_bytes()
+        )
+        shutil.copy(self.config / "server.key", staging_dir / "privkey.pem")
+
+        discovered = self.shell(f"""
+export BUDS_SSL_CA_FILE="$CONFIG_DIR/ca.crt"
+openssl() {{ {openssl_bin} "$@"; }}
+discover_matching_lineages node.example.com
+""").strip()
+        self.assertEqual(discovered, "")
+
+        # 2. When Certbot issues into node.example.com-0001 because node.example.com has old/staging files,
+        # setup_certificates MUST select and bind node.example.com-0001 rather than node.example.com!
+        (self.config / "server.crt").unlink()
+        (self.config / "server.key").unlink()
+        valid_0001 = self.directory / "etc/letsencrypt/live/node.example.com-0001"
+        out = self.shell(f"""
+export BUDS_SSL_CA_FILE="$CONFIG_DIR/ca.crt"
+openssl() {{ {openssl_bin} "$@"; }}
+export -f openssl chown
+IS_NAT=false; IS_CONTAINER=false; HAVE_CERTBOT=true; DOMAIN=node.example.com
+is_nginx_running() {{ return 1; }}; is_port_80_listening() {{ return 1; }}
+configure_renewal() {{ :; }}
+certbot() {{
+    mkdir -p "{valid_0001.as_posix() if os.name != 'nt' else self.sandbox + '/etc/letsencrypt/live/node.example.com-0001'}"
+    cat "$SANDBOX/signed.crt" "$CONFIG_DIR/ca.crt" > "$SANDBOX/etc/letsencrypt/live/node.example.com-0001/fullchain.pem"
+    cp "$CONFIG_DIR/server_valid.key" "$SANDBOX/etc/letsencrypt/live/node.example.com-0001/privkey.pem" 2>/dev/null || true
+    return 0
+}}
+cp "$SANDBOX/etc/letsencrypt/live/node.example.com/privkey.pem" "$CONFIG_DIR/server_valid.key"
+setup_certificates <<<'1'
+rm -f "$CONFIG_DIR/server_valid.key"
+get_cert_lineage node.example.com
+""", "install.sh")
+        self.assertEqual(out.strip().splitlines()[-1], "node.example.com-0001")
+        self.assertTrue((self.config / "server.crt").is_file())
+        self.assertIn("node.example.com-0001", (self.directory / "etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh").read_text())
+
+    def test_adversarial_nginx_brace_depth_webroot_block_and_dns01_secret_notice(self):
+        sites = self.directory / "etc/nginx/sites-enabled"
+        sites.mkdir(parents=True)
+        w_main = self.directory / "var/www/main"
+        w_static = self.directory / "var/www/static"
+        w_acme = self.directory / "var/www/acme"
+        w_other = self.directory / "var/www/other"
+        for d in (w_main, w_static, w_acme, w_other):
+            d.mkdir(parents=True)
+        # Nested location /assets/ { root .../static; } MUST NOT overwrite server-level root .../main!
+        (sites / "site.conf").write_text(
+            f"server {{\n  server_name node.example.com;\n  root {self.sandbox}/var/www/main;\n"
+            f"  location /assets/ {{\n    root {self.sandbox}/var/www/static;\n  }}\n}}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.shell("find_nginx_webroot node.example.com\n").strip(), f"{self.sandbox}/var/www/main")
+        # Explicit location ^~ /.well-known/acme-challenge/ { root .../acme; } SHOULD be preferred over server root.
+        (sites / "site.conf").write_text(
+            f"server {{\n  server_name node.example.com;\n  root {self.sandbox}/var/www/main;\n"
+            f"  location ^~ /.well-known/acme-challenge/ {{\n    root {self.sandbox}/var/www/acme;\n  }}\n"
+            f"  location /assets/ {{\n    root {self.sandbox}/var/www/static;\n  }}\n}}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.shell("find_nginx_webroot node.example.com\n").strip(), f"{self.sandbox}/var/www/acme")
+
+        # When local HTTP :80 responds with wrong content (e.g. another vhost), setup_certificates MUST block --webroot
+        # and leave zero .well-known residue in the directory.
+        (self.directory / "actions").write_text("")
+        self.shell(f"""
+IS_NAT=false; IS_CONTAINER=false; HAVE_CERTBOT=true; DOMAIN=node.example.com
+is_nginx_running() {{ return 0; }}; is_port_80_listening() {{ return 0; }}
+find_nginx_webroot() {{ echo "{self.sandbox}/var/www/other"; }}
+curl() {{ printf 'wrong-vhost-body\\n200'; return 0; }}
+certbot() {{ echo "certbot $*" >> "$ACTION_FILE"; return 1; }}
+generate_self_signed_cert() {{ echo self-signed >> "$ACTION_FILE"; }}
+setup_certificates <<<'1\ny'
+""", "install.sh")
+        self.assertIn("--nginx", self.actions())
+        self.assertNotIn("--webroot", self.actions())
+        self.assertFalse((w_other / ".well-known").exists())
+
+        # DNS-01 credential atomic overwrite & explicit retention security warning on uninstall.
+        secret_dir = self.directory / "etc/letsencrypt/.secrets"
+        secret_dir.mkdir(parents=True)
+        cred = secret_dir / "buds-hy2-cloudflare-node.example.com.ini"
+        cred.write_text("old\n")
+        renewal = self.directory / "etc/letsencrypt/renewal"
+        renewal.mkdir(parents=True)
+        (renewal / "node.example.com.conf").write_text(
+            f"dns_cloudflare_credentials = {self.sandbox}/etc/letsencrypt/.secrets/buds-hy2-cloudflare-node.example.com.ini\n"
+        )
+        self.shell("""
+certbot() { [[ "$1" == plugins ]] && { echo dns-cloudflare; return 0; }; return 0; }
+issue_cloudflare_dns01_cert node.example.com <<<'cf_valid_token_1234567890abcdef'
+""")
+        self.assertIn("cf_valid_token_1234567890abcdef", cred.read_text())
+        self.node_config()
+        uninst_out = self.shell("uninstall <<<'y'\n")
+        self.assertTrue(cred.exists())
+        self.assertIn("安全提示", uninst_out)
+        self.assertIn("buds-hy2-cloudflare-node.example.com.ini", uninst_out)
+        # Explicit --purge-secrets deletes it cleanly.
+        self.config.mkdir(parents=True, exist_ok=True)
+        self.node_config()
+        self.shell("uninstall --purge-secrets <<<'y'\n")
+        self.assertFalse(cred.exists())
+
+    def test_adversarial_rollback_custom_timer_and_double_rollback_idempotency(self):
+        cli = self.directory / "usr/local/bin/buds"
+        cli.parent.mkdir(parents=True)
+        prev_text = '#!/usr/bin/env bash\nSCRIPT_VERSION="1.8.0"\necho "buds-hy2 v1.8.0"\n# end buds-hy2 CLI\n'
+        bad_text = '#!/usr/bin/env bash\nSCRIPT_VERSION="1.8.2"\necho "broken-release"\n# end buds-hy2 CLI\n'
+        cli.write_text(bad_text, newline="\n")
+        cli.with_name("buds.previous").write_text(prev_text, newline="\n")
+        timer = self.directory / "etc/systemd/system/buds-hy2-update.timer"
+        timer.parent.mkdir(parents=True)
+        timer.write_text("[Timer]\nOnCalendar=daily\n# admin customized schedule\n", newline="\n")
+        out1 = self.shell("""
+has_systemd() { :; }
+flock() { :; }
+rollback_script
+""")
+        self.assertIn("回退至 v1.8.0", out1)
+        self.assertIn("保留原单元文件", out1)
+        self.assertTrue(timer.is_file())
+        self.assertIn("OnCalendar=daily", timer.read_text())
+        self.assertIn("systemctl disable --now buds-hy2-update.timer", self.actions())
+        self.assertEqual(cli.read_text(), prev_text)
+        self.assertEqual(cli.with_name("buds.rolled-back").read_text(), bad_text)
+        # Second consecutive rollback MUST NOT overwrite buds.rolled-back with prev_text!
+        out2 = self.shell("has_systemd() { :; }; flock() { :; }; rollback_script\n")
+        self.assertIn("已是备份版本 v1.8.0", out2)
+        self.assertEqual(cli.with_name("buds.rolled-back").read_text(), bad_text)
+
+    def test_adversarial_verify_catches_warp_bypass_direct_leak_explicit_bind_and_hopping(self):
+        self.certificates()
+        (self.config / "config.yaml").write_text(
+            'listen: 203.0.113.10:28965-28990\nauth:\n  password: "test-password"\n'
+            'obfs:\n  type: salamander\n  salamander:\n    password: "test-obfs"\n',
+            encoding="utf-8",
+        )
+        (self.config / "client.yaml").write_text(
+            'server: node.example.com:28965-28990\ntls:\n  sni: node.example.com\n  insecure: true\n',
+            encoding="utf-8",
+        )
+        core = self.directory / "usr/local/bin/hysteria"
+        core.parent.mkdir(parents=True, exist_ok=True)
+        core.write_text('#!/usr/bin/env bash\ncp "$3" "$SANDBOX/captured-client.yaml"\nsleep 1\n', newline="\n")
+        core.chmod(0o755)
+        warp_dir = self.directory / "etc/buds-hy2/warp-split"
+        warp_dir.mkdir(parents=True)
+        (warp_dir / "domains").write_text("google.com\n", encoding="utf-8")
+        (self.directory / "etc/resolv.conf").write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+        python = shlex.quote(Path(sys.executable).as_posix())
+
+        # Case 1: direct_url unexpectedly reports warp=on (global takeover leak) AND missing hopping redirect -> FAIL!
+        fail_out = self.shell(f'PYTHON_BIN={python}\nexport SANDBOX\n' + r"""
+mkdir -p "$SANDBOX/bin"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "{\"nftables\":[]}"' > "$SANDBOX/bin/nft"
+printf '%s\r\n' '@echo {"nftables":[]}' > "$SANDBOX/bin/nft.cmd"
+chmod +x "$SANDBOX/bin/nft"
+export PATH="$SANDBOX/bin:$PATH"
+has_systemd() { :; }
+systemctl() { [[ "$1" == is-active ]]; }
+resolve_domain_ipv4() { echo 203.0.113.10; }
+python3() {
+    if [[ "$*" == *getsockname* ]]; then echo 31081; else "$PYTHON_BIN" -X utf8 "$@"; fi
+}
+ss() { [[ "$*" == *-lnt* ]] && echo 'LISTEN 0 128 127.0.0.1:31081 0.0.0.0:*'; }
+curl() {
+    case "$*" in
+        *socks5h://*trace*) printf 'warp=on\nip=104.28.1.1\nloc=US\n' ;;
+        *socks5h://*generate_204*)
+            local prev=""
+            for arg in "$@"; do
+                if [[ "$prev" == "-o" ]]; then printf 'warp=off\nip=203.0.113.10\n' > "$arg"; fi
+                prev="$arg"
+            done
+            printf '204 0.05' ;;
+    esac
+}
+if verify_nodes main 2>&1; then exit 9; fi
+""")
+        self.assertIn("server: 203.0.113.10:28965", (self.directory / "captured-client.yaml").read_text())
+        self.assertIn("端口跳跃转发：未在 nftables/iptables PREROUTING 中检测到", fail_out)
+        self.assertIn("对照站分流边界异常", fail_out)
+        self.assertIn("分流出口核验失败", fail_out)
+
+    def test_warp_dual_stack_isolation_and_autonomous_single_family_self_healing(self):
+        python = shlex.quote(Path(sys.executable).as_posix())
+        # Simulate the live RackNerd scenario: dual-stack WARP where 1.1.1.1 tunnel probe passes,
+        # IPv6 targets succeed in 0.09s, while IPv4 targets consistently time out (rc=28).
+        out = self.shell(f'python3() {{ {python} -X utf8 "$@"; }}\n' + r"""
+mkdir -p "$WARP_DIR" "$SANDBOX/bin" "$SANDBOX/etc/systemd/system"
+touch "$WARP_DIR/.buds-managed"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$SANDBOX/bin/sing-box"
+chmod 755 "$SANDBOX/bin/sing-box"
+warp_exec_safe() { :; }
+printf 'ExecStart=%s/bin/sing-box run -c %s/config.json\n' "$SANDBOX" "$WARP_DIR" > "$WARP_DIR/$WARP_UNIT"
+ln "$WARP_DIR/$WARP_UNIT" "$SANDBOX/etc/systemd/system/$WARP_UNIT"
+cat > "$SANDBOX/dual.conf" <<'WG'
+[Interface]
+Address = 172.16.0.2/32, 2606:4700:110::2/128
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+[Peer]
+PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=
+Endpoint = 162.159.192.1:2408
+AllowedIPs = 0.0.0.0/0, ::/0
+WG
+printf '%s\n' google.com youtube.com > "$WARP_LIST"
+cp "$WARP_LIST" "$WARP_DIR/domains"
+warp_config "$SANDBOX/dual.conf" "$WARP_DIR/domains" 1.14.4 > "$WARP_DIR/base.json"
+warp_prepare_policy files-only
+(cd "$WARP_DIR" && python3 -I policy.py render base.json "$WARP_LIST" .)
+cp "$WARP_DIR/config.json" "$SANDBOX/initial_dual.json"
+
+has_systemd() { :; }
+flock() { :; }
+resolvectl() { :; }
+systemctl() {
+    echo "$*" >> "$ACTION_FILE"
+    if [[ "$1" == restart && "$2" == "$WARP_UNIT" ]]; then
+        (cd "$WARP_DIR" && python3 -I policy.py render base.json "$WARP_LIST" . "$WARP_GEMINI_FAMILY" "$WARP_EGRESS_FAMILY")
+    fi
+    return 0
+}
+warp_tunnel_probe() { echo "WARP 隧道 HTTPS 出口验证通过。 地区 US（Cloudflare）"; return 0; }
+warp_verify() { return 0; }
+warp_trace() { return 0; }
+warp_gemini_check() { return 0; }
+# Mock target check DNS: reflects whether A records were suppressed in config.json!
+warp_target_check() {
+    local v4_enabled=true
+    if grep -Fq '"query_type": ["A"], "action": "predefined"' "$WARP_DIR/config.json"; then
+        v4_enabled=false
+    fi
+    if [[ "$v4_enabled" == true ]]; then
+        echo "www.google.com IPv4 业务探测失败（连续 2 次失败，HTTP 和耗时：000 8.001），请核对该地址族的分流出口。" >&2
+        echo "www.google.com IPv6 HTTPS 204（首次成功，耗时 0.091 秒）"
+        [[ -n "${WARP_TARGET_REPORT:-}" ]] && printf '0 1 1 0\n' > "$WARP_TARGET_REPORT"
+        return 1
+    fi
+    echo "www.google.com IPv6 HTTPS 204（首次成功，耗时 0.088 秒）"
+    echo "www.youtube.com IPv6 HTTPS 204（首次成功，耗时 0.092 秒）"
+    [[ -n "${WARP_TARGET_REPORT:-}" ]] && printf '0 0 2 0\n' > "$WARP_TARGET_REPORT"
+    return 0
+}
+warp_manage repair 2>&1
+warp_manage egress-family
+""")
+        # 1. Verify initial dual-stack config isolates IPv4 FakeIP -> prefer_ipv4 and IPv6 FakeIP -> prefer_ipv6!
+        initial_cfg = json.loads((self.directory / "initial_dual.json").read_text())
+        resolves = [r for r in initial_cfg["route"]["rules"] if r.get("action") == "resolve"]
+        self.assertEqual(len(resolves), 2)
+        self.assertEqual(resolves[0]["source_ip_cidr"], "198.18.240.1/32")
+        self.assertEqual(resolves[0]["strategy"], "prefer_ipv4")
+        self.assertEqual(resolves[1]["source_ip_cidr"], "fd42:6275:6473::1/128")
+        self.assertEqual(resolves[1]["strategy"], "prefer_ipv6")
+        # 2. Verify repair autonomously converged to healthy IPv6 and passed!
+        self.assertIn("已自动将分流收敛至健康的 IPV6 出口", out)
+        self.assertIn("诊断汇总 → WARP隧道:通过 · 系统选路:通过 · 原生对照:通过 · Google/YouTube:通过 · Gemini:通过", out)
+        self.assertIn("自愈修复已完成", out)
+        self.assertIn("当前自愈收敛为 ipv6", out)
+        healed_cfg = json.loads((self.directory / "etc/buds-hy2/warp-split/config.json").read_text())
+        healed_resolves = [r for r in healed_cfg["route"]["rules"] if r.get("action") == "resolve"]
+        self.assertEqual(len(healed_resolves), 1)
+        self.assertEqual(healed_resolves[0]["strategy"], "ipv6_only")
 
 def verify_linux_source_ports():
     import socket

@@ -25,6 +25,9 @@ jobs:
         run: /usr/bin/python3 scripts/test_regressions.py
       - name: Verify port reservations with the Linux kernel
         run: sudo unshare --net -- /usr/bin/python3 scripts/test_regressions.py --verify-netns
+      - name: Verify real HY2 + sing-box + kernel WireGuard dual egress and port hopping
+        if: matrix.runner == 'ubuntu-24.04'
+        run: sudo bash scripts/test_dual_egress_netns.sh
   fresh-install:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
