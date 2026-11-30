@@ -10,6 +10,7 @@ if ! printf 'node.invalid\n24443\n\n2\n' | bash /src/install.sh > "$work/install
 fi
 buds hy2 version
 hy2 version
+if command -v nginx >/dev/null; then echo "Unexpected web server installation." >&2; exit 1; fi
 buds hy2 stop
 buds hy2 start
 mkdir "$work/public"

@@ -152,7 +152,7 @@ buds hy2 warp domains reset                        # 用内置 Google 清单替�
 
 查看本次开机的启动和巡检记录可用`journalctl -b -u buds-warp-split -u buds-warp-watch --no-pager -n 80`。内核维护前后各执行一次B区第2项，再用实际客户端各访问一个分流网站和一个原生出口网站。
 
-批量导入时可每行写一个域名，支持空行和`#`注释，空文件表示清空。脚本统一大小写并去重。可先用`buds hy2 warp domains list > /root/my-domains.txt`导出、编辑，再导入。配置保存在`/etc/buds-hy2/warp-domains`，关闭分流、重启和升级CLI后继续保留。在线修改会重启专用WARP服务，已有WARP连接需要重连；新规则启动失败时脚本会尝试恢复原清单和服务。
+批量导入时可每行写一个域名，支持空行和`#`注释，空文件表示清空。脚本统一大小写并去重。可先用`buds hy2 warp domains list > /root/my-domains.txt`导出、编辑，再导入。配置保存在`/etc/buds-hy2/warp-domains`，关闭分流、重启和升级CLI后继续保留。在线修改若改变实际生效的分流规则，会重启专用WARP服务，已有WARP连接需要重连；新规则启动失败时脚本会尝试恢复原清单和服务。
 
 从v1.4.0升级时，正在运行的旧服务继续使用原清单，`domains list`可查看。要立即切换到仅Google的默认规则，执行`buds hy2 warp domains reset`。
 
@@ -180,7 +180,9 @@ buds hy2 warp domains reset                        # 用内置 Google 清单替�
   bash -n "$work/buds"
   chmod 755 "$work/buds"
   mv -f "$work/buds" /usr/local/bin/buds
-  ln -sf /usr/local/bin/buds /usr/local/bin/hy2
+  if [ ! -e /usr/local/bin/hy2 ] && [ ! -L /usr/local/bin/hy2 ]; then
+    ln -s /usr/local/bin/buds /usr/local/bin/hy2
+  fi
 )
 ```
 
@@ -206,7 +208,7 @@ Let's Encrypt模式会复用并启用已有续签定时器或cron任务，缺失
 
 全新安装会为原生客户端配置本机SOCKS5入口`127.0.0.1:1080`。新装的网络调优仅在需要时提高UDP套接字缓冲区上限。卸载会保留配置目录内的其他文件、管理员的systemd附加配置及其他程序占用的快捷命令。
 
-开发验证：`python scripts/test_regressions.py`执行隔离回归测试（需Python 3和Bash），`python scripts/sync_cli.py --check`检查CLI与安装器内嵌版本的一致性。测试使用临时文件和系统命令替身，不执行真实安装。
+开发验证：`python scripts/test_regressions.py`执行隔离回归测试（需Python 3和Bash），`python scripts/sync_cli.py --check`检查CLI与安装器内嵌版本的一致性。回归测试使用临时文件和系统命令替身。GitHub Actions另在隔离的Linux网络命名空间验证源端口保留，并在Debian和Alpine容器中完成真实安装、启停和原生客户端传输。
 
 ## 仓库更新资产
 

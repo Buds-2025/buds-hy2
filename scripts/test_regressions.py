@@ -2111,6 +2111,18 @@ grep -Fxq '# locally maintained' "$hook"
 [[ -f "$dir/hysteria-server@.service" && -f "$dir/hysteria-server.service.d/override.conf" ]]
 """)
 
+    def test_renewal_dry_run_only_selects_the_node_certificate(self):
+        self.shell("""
+hook="$SANDBOX/etc/letsencrypt/renewal-hooks/deploy/hysteria-sync.sh"
+mkdir -p "$(dirname "$hook")"
+touch "$hook"
+is_cert_self_signed() { return 1; }
+get_domain() { echo node.example.com; }
+certbot() { echo "$*" >> "$ACTION_FILE"; }
+renew_test
+""")
+        self.assertEqual(self.actions().strip(), "renew --cert-name node.example.com --dry-run --run-deploy-hooks")
+
     def test_additional_node_public_port_edit_preserves_runtime_and_recovers_from_failed_save(self):
         m = self.node_manager()
         node = self.config / "nodes/work"

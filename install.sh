@@ -161,14 +161,15 @@ install_dependencies() {
         apt-get install -y -qq curl openssl ca-certificates procps >/dev/null 2>&1 || true
         apt-get install -y -qq wget ufw iptables iproute2 dnsutils libcap2-bin >/dev/null 2>&1 || true
         apt-get install -y -qq python3 python3-yaml util-linux >/dev/null 2>&1 || true
-        apt-get install -y -qq certbot python3-certbot-nginx >/dev/null 2>&1 || true
+        apt-get install -y -qq certbot >/dev/null 2>&1 || true
+        if command -v nginx >/dev/null; then apt-get install -y -qq python3-certbot-nginx >/dev/null 2>&1 || true; fi
     elif command -v apk >/dev/null 2>&1; then
         apk update >/dev/null 2>&1 || true
         apk add --no-cache curl openssl ca-certificates procps >/dev/null 2>&1 || true
         apk add --no-cache python3 py3-yaml util-linux >/dev/null 2>&1 || true
         apk add --no-cache wget iptables iproute2 bind-tools libcap shadow tzdata >/dev/null 2>&1 || true
         apk add --no-cache certbot >/dev/null 2>&1 || true
-        apk add --no-cache certbot-nginx >/dev/null 2>&1 || true
+        if command -v nginx >/dev/null; then apk add --no-cache certbot-nginx >/dev/null 2>&1 || true; fi
     elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
         local manager
         manager=$(command -v dnf || command -v yum)
@@ -176,13 +177,15 @@ install_dependencies() {
         "$manager" install -y -q wget iptables iproute bind-utils libcap >/dev/null 2>&1 || true
         "$manager" install -y -q python3 python3-pyyaml util-linux >/dev/null 2>&1 || true
         "$manager" install -y -q epel-release >/dev/null 2>&1 || true
-        "$manager" install -y -q certbot python3-certbot-nginx >/dev/null 2>&1 || true
+        "$manager" install -y -q certbot >/dev/null 2>&1 || true
+        if command -v nginx >/dev/null; then "$manager" install -y -q python3-certbot-nginx >/dev/null 2>&1 || true; fi
     elif command -v pacman >/dev/null 2>&1; then
         # 不刷新索引后仅升级部分软件，也不自动升级整机。
         pacman -S --needed --noconfirm curl openssl ca-certificates procps-ng >/dev/null 2>&1 || true
         pacman -S --needed --noconfirm wget iptables iproute2 bind libcap >/dev/null 2>&1 || true
         pacman -S --needed --noconfirm python python-yaml util-linux >/dev/null 2>&1 || true
-        pacman -S --needed --noconfirm certbot certbot-nginx >/dev/null 2>&1 || true
+        pacman -S --needed --noconfirm certbot >/dev/null 2>&1 || true
+        if command -v nginx >/dev/null; then pacman -S --needed --noconfirm certbot-nginx >/dev/null 2>&1 || true; fi
     else
         warn "未识别到主流包管理器，检查现有系统工具。"
     fi
