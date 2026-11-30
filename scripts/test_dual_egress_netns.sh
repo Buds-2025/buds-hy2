@@ -76,6 +76,7 @@ chmod 600 "$WORK/warp.conf"
 ip netns add "$PEER_NS"
 ip -n "$PEER_NS" link set lo up
 ip -n "$PEER_NS" addr add 1.1.1.1/32 dev lo
+ip -n "$PEER_NS" -6 addr add 2606:4700:4700::1111/128 dev lo
 ip -n "$PEER_NS" addr add 198.51.100.80/32 dev lo
 ip -n "$PEER_NS" -6 addr add 2001:db8::80/128 dev lo
 
@@ -160,9 +161,18 @@ class DualStackHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
         super().server_bind()
 
-dns_srv = ThreadingUDPServer(("0.0.0.0", 53), DNSHandler)
+class ThreadingUDPServer6(socketserver.ThreadingMixIn, socketserver.UDPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+
+# Bind each DNS listener to its exact IP so Linux sets matching UDP source address on replies across wg0/veth!
+for bind_ip in ("1.1.1.1", "10.200.1.1"):
+    srv = ThreadingUDPServer((bind_ip, 53), DNSHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+srv6 = ThreadingUDPServer6(("2606:4700:4700::1111", 53), DNSHandler)
+threading.Thread(target=srv6.serve_forever, daemon=True).start()
+
 http_srv = DualStackHTTPServer(("::", 18080), DualEgressHTTP)
-threading.Thread(target=dns_srv.serve_forever, daemon=True).start()
 http_srv.serve_forever()
 PY
 
