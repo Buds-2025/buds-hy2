@@ -863,27 +863,36 @@ if warp_tunnel_probe; then exit 9; fi
         manager["SYSCTL_FILE"] = target
         other = self.directory / "site.conf"
         manager["external_reservation_files"] = lambda: [other] if other.exists() else []
-        state = {"current": "40000,50000-50010", "writable": True}
+        state = {"current": "40000,50000-50010", "port_range": "32768 60999", "writable": True}
         writes = []
         def run(*args):
-            if args[-1] == "net.ipv4.ip_local_port_range":
-                return SimpleNamespace(stdout="32768 60999")
             if args[1] == "-n":
+                key = args[-1]
+                if key == "net.ipv4.ip_local_port_range":
+                    return SimpleNamespace(stdout=state["port_range"])
                 return SimpleNamespace(stdout=state["current"])
             if not state["writable"]:
                 raise ValueError("read only")
-            state["current"] = args[-1].split("=")[1]
-            writes.append(state["current"])
+            key, val = args[-1].split("=", 1)
+            if key == "net.ipv4.ip_local_port_range":
+                state["port_range"] = val
+            else:
+                state["current"] = val
+            writes.append((key, val))
         manager["run"] = run
         (self.config / "config.yaml").touch()
         manager["PRIMARY_LISTEN"] = "28965-49652"
         with patch.object(os, "fchown", create=True), patch.object(os, "fchmod", create=True), redirect_stdout(StringIO()):
             sync()
             self.assertEqual(state["current"], "28965-49652,50000-50010")
-            self.assertIn("# owned: 28965-39999,40001-49652", target.read_text())
-            self.assertIn(" = 28965-49652,50000-50010", target.read_text())
+            self.assertEqual(state["port_range"], "50011 65535")
+            text = target.read_text()
+            self.assertIn("# owned: 28965-39999,40001-49652", text)
+            self.assertIn("# orig_port_range: 32768 60999", text)
+            self.assertIn("net.ipv4.ip_local_reserved_ports = 28965-49652,50000-50010", text)
+            self.assertIn("net.ipv4.ip_local_port_range = 50011 65535", text)
             sync()
-            self.assertEqual(len(writes), 1)
+            self.assertEqual(len(writes), 2)
             with self.assertRaisesRegex(ValueError, "耗尽"):
                 sync(extra="30000-62000")
             state["writable"] = False
@@ -893,7 +902,20 @@ if warp_tunnel_probe; then exit 9; fi
             state["writable"] = True
             sync(primary="24443")
             self.assertEqual(state["current"], "40000,50000-50010")
+            self.assertEqual(state["port_range"], "32768 60999")
             self.assertFalse(target.exists())
+            # Respect external ip_local_port_range management (do not overwrite admin's port range).
+            other.write_text("net.ipv4.ip_local_port_range = 10240 65000\n")
+            state["port_range"] = "10240 65000"
+            state["current"] = "50000-50010"
+            sync()
+            self.assertEqual(state["port_range"], "10240 65000")
+            self.assertNotIn("net.ipv4.ip_local_port_range", target.read_text())
+            sync(primary="24443")
+            self.assertFalse(target.exists())
+            other.unlink()
+            state["port_range"] = "32768 60999"
+            state["current"] = "40000,50000-50010"
             other.write_text("net.ipv4.ip_local_reserved_ports = 443,444")
             with self.assertRaisesRegex(ValueError, "site.conf"):
                 sync()
@@ -902,6 +924,25 @@ if warp_tunnel_probe; then exit 9; fi
             other.write_text("net.ipv4.ip_local_reserved_ports = 28965-49652")
             sync()
             self.assertFalse(target.exists())
+
+    def test_warp_ephemeral_overlap_warning(self):
+        rfile = self.directory / "range"
+        sfile = self.directory / "reserved"
+        rfile.write_text("32768\t60999\n", encoding="utf-8")
+        sfile.write_text("28965-49652\n", encoding="utf-8")
+        out_bad = self.shell(f"""
+python3() {{ {shlex.quote(sys.executable)} -X utf8 "$@"; }}
+body=$(declare -f warp_check_ephemeral_overlap)
+body="${{body//\\/proc\\/sys\\/net\\/ipv4\\/ip_local_port_range/{rfile.as_posix()}}}"
+body="${{body//\\/proc\\/sys\\/net\\/ipv4\\/ip_local_reserved_ports/{sfile.as_posix()}}}"
+eval "$body"
+warp_check_ephemeral_overlap 2>&1
+printf '49653\\t65535\\n' > {shlex.quote(rfile.as_posix())}
+out=$(warp_check_ephemeral_overlap 2>&1)
+[[ -z "$out" ]] || {{ echo "unexpected: $out"; exit 9; }}
+""")
+        self.assertIn("大段重叠", out_bad)
+        self.assertIn("16885", out_bad)
 
     def test_fallback_changes_only_runtime_port_for_default_cloudflare_peer(self):
         self.shell('cd "$SANDBOX"; warp_policy_tool > policy.py')
@@ -2873,10 +2914,18 @@ def verify_linux_source_ports():
         (case.config / "config.yaml").touch()
         sync = manager["sync_reserved_ports"]
         sync()
+        shifted_range = subprocess.check_output(["sysctl", "-n", "net.ipv4.ip_local_port_range"], text=True).split()
+        if shifted_range != ["42501", "65535"]:
+            raise AssertionError(f"Expected shifted ephemeral port range 42501-65535, got {shifted_range}")
         # Model a fresh boot loading the generated file; the kernel itself allocates each socket.
         subprocess.run(["sysctl", "-qw", f"{key}="], check=True)
+        subprocess.run(["sysctl", "-qw", "net.ipv4.ip_local_port_range=38000 43001"], check=True)
         subprocess.run(["sysctl", "-qp", str(target)], check=True)
+        reloaded_range = subprocess.check_output(["sysctl", "-n", "net.ipv4.ip_local_port_range"], text=True).split()
+        if reloaded_range != ["42501", "65535"]:
+            raise AssertionError(f"Expected sysctl reload to restore shifted port range, got {reloaded_range}")
         sockets = []
+        bound_ports = []
         try:
             for _ in range(512):
                 stream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -2885,13 +2934,17 @@ def verify_linux_source_ports():
                 port = stream.getsockname()[1]
                 if 40000 <= port <= 42000 or port == 42500:
                     raise AssertionError(f"Kernel allocated reserved port {port}")
+                bound_ports.append(port)
+            if len(set(bound_ports)) < 480:
+                raise AssertionError(f"Unexpected ephemeral port collision pileup: {len(set(bound_ports))}/512 unique")
         finally:
             for stream in sockets:
                 stream.close()
         sync(primary="24443")
         remaining = subprocess.check_output(["sysctl", "-n", key], text=True).strip()
-        if remaining != "40123,42500" or target.exists():
-            raise AssertionError("External reservation ownership was lost")
+        restored_range = subprocess.check_output(["sysctl", "-n", "net.ipv4.ip_local_port_range"], text=True).split()
+        if remaining != "40123,42500" or target.exists() or restored_range != ["38000", "43001"]:
+            raise AssertionError(f"External reservation or port range restoration failed: rem={remaining}, range={restored_range}")
         # Also verify kernel split-route table isolation between native interface and buds-warp0 TUN/dummy.
         if shutil.which("ip"):
             subprocess.run(["ip", "link", "set", "lo", "up"], check=True)

@@ -4,7 +4,7 @@ set -e
 CONFIG_DIR="/etc/hysteria"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 CLIENT_CONFIG_FILE="${CONFIG_DIR}/client.yaml"
-SCRIPT_VERSION="1.8.3"
+SCRIPT_VERSION="1.8.4"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
 UPDATE_URL="https://raw.githubusercontent.com/Buds-2025/buds-hy2/main/buds"
@@ -2698,9 +2698,50 @@ warp_requirements() {
     return "$failed"
 }
 
+warp_check_ephemeral_overlap() {
+    local range_path="/proc/sys/net/ipv4/ip_local_port_range"
+    local res_path="/proc/sys/net/ipv4/ip_local_reserved_ports"
+    [[ -r "$range_path" && -r "$res_path" ]] || return 0
+    python3 -I - "$range_path" "$res_path" <<'PY' || true
+from pathlib import Path
+import re
+import sys
+
+def parse_spans(text):
+    spans = []
+    for item in text.strip().split(","):
+        item = item.strip()
+        if not item:
+            continue
+        m = re.fullmatch(r"([0-9]{1,5})(?:-([0-9]{1,5}))?", item)
+        if m:
+            lo, hi = int(m[1]), int(m[2] or m[1])
+            if 1 <= lo <= hi <= 65535:
+                spans.append((lo, hi))
+    spans.sort()
+    merged = []
+    for lo, hi in spans:
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+parts = Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore").split()
+if len(parts) != 2:
+    sys.exit(0)
+lo, hi = int(parts[0]), int(parts[1])
+spans = parse_spans(Path(sys.argv[2]).read_text(encoding="utf-8", errors="ignore"))
+max_hole = max((min(e, hi) - max(s, lo) + 1 for s, e in spans if s <= hi and e >= lo), default=0)
+if max_hole > 64:
+    print(f"警告：系统临时端口范围 ({lo}-{hi}) 与跳跃保留端口存在大段重叠（最大连续重叠 {max_hole} 端口），易导致源端口扎堆与分流超时；请运行 buds hy2 warp repair 修复。", file=sys.stderr)
+PY
+}
+
 warp_doctor() (
     local detected profile binary version work failed=0
     warp_requirements || failed=1
+    warp_check_ephemeral_overlap
     if [[ -f "$WARP_DIR/.buds-managed" ]] && systemctl is-active --quiet "$WARP_UNIT"; then
         warp_runtime_binary || return 1
         echo "WARP 服务已运行。可使用 buds hy2 warp check 检查实际出口。"
@@ -3131,6 +3172,7 @@ warp_manage() (
                 fi
             fi
             [[ -z "$rep_file" ]] || rm -f -- "$rep_file"
+            warp_check_ephemeral_overlap
             if [[ -s "$WARP_DIR/domains" ]]; then
                 st_gemini="通过"
                 warp_gemini_check || { failed=1; st_gemini="失败"; }
@@ -3209,6 +3251,7 @@ CORE = "/usr/local/bin/hysteria"
 NODE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")
 FIREWALL_PREFIX = "buds-hy2-node-"
 SYSCTL_KEY = "net.ipv4.ip_local_reserved_ports"
+PORT_RANGE_KEY = "net.ipv4.ip_local_port_range"
 SYSCTL_FILE = Path("/etc/sysctl.d/99-buds-hy2-reserved-ports.conf")
 
 
@@ -3554,8 +3597,76 @@ def spans_text(spans):
     return ",".join(f"{first}-{last}" if first != last else str(first) for first, last in spans)
 
 
+def parse_port_range(text):
+    items = re.findall(r"[0-9]{1,5}", (text or "").strip())
+    if len(items) == 2:
+        lo, hi = int(items[0]), int(items[1])
+        if 1 <= lo <= hi <= 65535:
+            return lo, hi
+    raise ValueError(f"无法识别系统临时端口范围：{text!r}")
+
+
+def choose_ephemeral_range(base_range, live_spans):
+    lo, hi = base_range
+    max_hole = max(
+        (min(e, hi) - max(s, lo) + 1 for s, e in live_spans if s <= hi and e >= lo),
+        default=0,
+    )
+    if max_hole <= 64:
+        return None
+    # 将系统临时端口范围收敛到未被保留段割裂的最宽连续高段，防止 Linux 内核哈希起点撞进保留区后扎堆复用首个可用偶数端口。
+    window = (min(32768, lo), 65535)
+    gaps = subtract_spans([window], live_spans)
+    if not gaps:
+        return None
+    best = max(gaps, key=lambda g: g[1] - g[0] + 1)
+    if best[1] - best[0] + 1 < 4096:
+        return None
+    return best
+
+
+def parse_reserved_file(old):
+    if not old:
+        return [], None, None
+    lines = old.splitlines()
+    if not lines or not lines[0].startswith("# buds-hy2"):
+        raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+    owned_seen = None
+    reserved_seen = None
+    orig_range = None
+    prev_managed_range = None
+    for line in lines[1:]:
+        if line.startswith("# owned: "):
+            if owned_seen is not None:
+                raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+            val = line[len("# owned: "):]
+            if not re.fullmatch(r"[0-9,\-]*", val):
+                raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+            owned_seen = parse_spans(val)
+        elif line.startswith("# orig_port_range: "):
+            if orig_range is not None:
+                raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+            orig_range = parse_port_range(line[len("# orig_port_range: "):])
+        elif line.startswith(f"{SYSCTL_KEY} = "):
+            if reserved_seen is not None:
+                raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+            val = line[len(f"{SYSCTL_KEY} = "):]
+            if not re.fullmatch(r"[0-9,\-]+", val):
+                raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+            reserved_seen = parse_spans(val)
+        elif line.startswith(f"{PORT_RANGE_KEY} = "):
+            if prev_managed_range is not None:
+                raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+            prev_managed_range = parse_port_range(line[len(f"{PORT_RANGE_KEY} = "):])
+        else:
+            raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+    if reserved_seen is None:
+        raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
+    return (owned_seen if owned_seen is not None else reserved_seen), orig_range, prev_managed_range
+
+
 def sync_reserved_ports(extra=None, primary=None):
-    """先保护新旧范围，节点切换完成后再回收归属明确的端口。"""
+    """先保护新旧范围，节点切换完成后再回收归属明确的端口；必要时收拢临时端口池避免源端口扎堆。"""
     spans = [ports(node["ports"]) for node in nodes()]
     if (BASE / "config.yaml").is_file():
         spans.append(ports((primary or PRIMARY_LISTEN).partition("#")[0].strip() or "443"))
@@ -3569,42 +3680,73 @@ def sync_reserved_ports(extra=None, primary=None):
     old = SYSCTL_FILE.read_text() if SYSCTL_FILE.exists() else ""
     if old and not old.startswith("# buds-hy2"):
         raise ValueError(f"{SYSCTL_FILE} 已被其他配置占用。")
-    previous = []
-    if old:
-        declared = re.fullmatch(r"# buds-hy2[^\n]*\n(?:# owned: ([0-9,\-]*)\n)?" +
-                                re.escape(SYSCTL_KEY) + r" = ([0-9,\-]+)\n?", old)
-        if not declared:
-            raise ValueError(f"无法识别 {SYSCTL_FILE} 的端口记录。")
-        previous = parse_spans(declared[1] if declared[1] is not None else declared[2])
+    previous, orig_range, prev_managed_range = parse_reserved_file(old)
     current = parse_spans(run("sysctl", "-n", SYSCTL_KEY).stdout)
+    cur_range = parse_port_range(run("sysctl", "-n", PORT_RANGE_KEY).stdout)
+    base_range = orig_range or cur_range
     foreign = subtract_spans(current, previous)
     live = merge_spans(foreign + desired)
     owned = subtract_spans(desired, foreign)
     # sysctl 的赋值会替换整行。宿主机另有持久策略时，不与管理员争夺开机加载顺序。
     external = False
+    external_range_managed = False
     for path in external_reservation_files():
-        values = re.findall(r"^\s*-?net[./]ipv4[./]ip_local_reserved_ports\s*=([^#;\n]*)",
-                            path.read_text(errors="replace"), re.M)
+        text_ext = path.read_text(errors="replace")
+        values = re.findall(r"^\s*-?net[./]ipv4[./]ip_local_reserved_ports\s*=([^#;\n]*)", text_ext, re.M)
         if values:
             external = True
             if not old and not subtract_spans(desired, current) and all(
                     not subtract_spans(desired, parse_spans(value)) for value in values):
                 continue
             raise ValueError(f"{path} 也管理源端口。请由管理员合并跳跃范围并应用，或选用单端口。")
+        if re.search(r"^\s*-?net[./]ipv4[./]ip_local_port_range\s*=", text_ext, re.M):
+            external_range_managed = True
     if external:
         return
+    target_range = None
     if desired:
-        ephemeral = ports("-".join(run("sysctl", "-n", "net.ipv4.ip_local_port_range").stdout.split()))
-        def available(reservations):
-            return sum(end - start + 1 for start, end in subtract_spans([ephemeral], reservations))
-        if not available(live) or available(live) < min(1024, available(current)):
+        if not external_range_managed or prev_managed_range is not None:
+            target_range = choose_ephemeral_range(base_range, live)
+        effective_ephemeral = target_range or base_range
+        def available(reservations, rng):
+            return sum(end - start + 1 for start, end in subtract_spans([rng], reservations))
+        if not available(live, effective_ephemeral) or available(live, effective_ephemeral) < min(1024, available(current, base_range)):
             raise ValueError("所选范围会耗尽系统临时端口或使可用数量低于安全余量。请缩小范围或改用单端口。")
-    content = (f"# buds-hy2 port hopping\n# owned: {spans_text(owned)}\n"
-               f"{SYSCTL_KEY} = {spans_text(live)}\n") if desired else ""
+        if target_range is not None:
+            desired_range = target_range
+        elif orig_range is not None and prev_managed_range is not None and cur_range == prev_managed_range:
+            desired_range = orig_range
+        else:
+            desired_range = cur_range
+        lines_out = [
+            "# buds-hy2 port hopping",
+            f"# owned: {spans_text(owned)}",
+        ]
+        if target_range is not None:
+            lines_out.append(f"# orig_port_range: {base_range[0]} {base_range[1]}")
+        lines_out.append(f"{SYSCTL_KEY} = {spans_text(live)}")
+        if target_range is not None:
+            lines_out.append(f"{PORT_RANGE_KEY} = {target_range[0]} {target_range[1]}")
+        content = "\n".join(lines_out) + "\n"
+    else:
+        content = ""
+        if orig_range is not None and prev_managed_range is not None and cur_range == prev_managed_range:
+            desired_range = orig_range
+        else:
+            desired_range = cur_range
     if live != current:
         run("sysctl", "-q", "-w", f"{SYSCTL_KEY}={spans_text(live)}")
         if parse_spans(run("sysctl", "-n", SYSCTL_KEY).stdout) != live:
             raise ValueError("源端口保留回读不一致。请核对其他网络管理程序后重试。")
+    if desired_range != cur_range:
+        try:
+            run("sysctl", "-q", "-w", f"{PORT_RANGE_KEY}={desired_range[0]} {desired_range[1]}")
+            if parse_port_range(run("sysctl", "-n", PORT_RANGE_KEY).stdout) != desired_range:
+                raise ValueError("系统临时端口范围回读不一致。请核对其他网络管理程序后重试。")
+        except Exception:
+            if live != current:
+                run("sysctl", "-q", "-w", f"{SYSCTL_KEY}={spans_text(current)}")
+            raise
     try:
         if content and old != content:
             SYSCTL_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -3612,11 +3754,15 @@ def sync_reserved_ports(extra=None, primary=None):
         elif old and not content:
             SYSCTL_FILE.unlink()
     except OSError:
+        if desired_range != cur_range:
+            run("sysctl", "-q", "-w", f"{PORT_RANGE_KEY}={cur_range[0]} {cur_range[1]}")
         if live != current:
             run("sysctl", "-q", "-w", f"{SYSCTL_KEY}={spans_text(current)}")
         raise
     if desired:
         print(f"已核对跳跃范围的源端口保护：{spans_text(desired)}")
+        if target_range is not None:
+            print(f"已同步调整系统临时端口范围（避开跳跃保留段，防源端口扎堆）：{target_range[0]}-{target_range[1]}")
 
 
 def protect_new_range(requested, previous=None):
