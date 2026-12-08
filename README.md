@@ -114,15 +114,15 @@ buds hy2 ports reset --yes                               # 撤回由端口管理
 
 ### WARP 系统级域名分流
 
-首页选 **B** 进入 WARP 分流管理，默认关闭。首次使用选 **1** 引导安装并启用。脚本会检查环境、准备 sing-box 和独立 WireGuard 配置，并在需要时确认是否迁移 DNS。启用后会验证选路和实际 WARP 出口。之后可留在同一菜单选 **2** 检测、**3** 管理域名、**5** 关闭，或选 **12** 恢复迁移前的 DNS。分步操作也可以使用同一菜单。
+首页选 **B** 进入 WARP 分流管理。首次选 **5** 安装并启用。新部署默认整份名单使用 WARP IPv4，Gemini 跟随名单；已有部署沿用现有策略。运行时第 5 项用于关闭分流。面板展示运行状态、名单数量、出口策略及 Gemini 是否单独选路。
 
-Gemini 提示地区受限时，先选 **B → 2**，分别查看 Cloudflare 报告的隧道地区和 Gemini 未登录页面经 IPv4、IPv6 入口返回的地区标记。如果两个入口结果不同，可在 **B → 4** 为已列入分流的 Gemini 域名指定 `ipv4` 或 `ipv6`，或选 `auto` 恢复默认。更改会短暂重载 WARP。登录后的可用性需在 Gemini 中确认。
+选 **1** 检测出口和 Gemini 未登录页面地区，**2** 管理名单，**3** 切换整份名单的出口（IPv4、IPv6 或自动）。固定地址族需要 WireGuard 配置支持该地址族。选 **4** 进入诊断与维护，查看日志、修复服务或管理 DNS。只有需要 Gemini 例外时才使用 **4 → 11**；选 auto 即恢复跟随名单。更改有效选路可能短暂重启 WARP。
 
 已有节点可运行 `buds hy2 update` 升级。直接使用可信源码时，将下文的`buds hy2 warp`换为`bash "/源码绝对路径/buds" hy2 warp`，并填入本机实际路径。
 
 适用于使用systemd和systemd-resolved的Linux VPS。`/etc/resolv.conf`中的有效`nameserver`必须全部指向本机存根`127.0.0.53`。混用外部DNS可能导致同一目标有时走WARP、有时走原出口。需要内核TUN、iproute2、Python 3、curl、flock，以及包含WireGuard和gVisor的sing-box 1.12或更高1.x版本。VPS的公网可以只有IPv4。内核关闭IPv6时只建立IPv4虚拟路由。sing-box可按[官方软件包说明](https://sing-box.sagernet.org/installation/package-manager/)安装。
 
-先在服务器上运行 `buds hy2 warp doctor`（**B → 6**）。它会检查 TUN、DNS、内核、WireGuard 配置和已有路由。脚本可识别活动 sing-box 服务、`/etc/s-box/sing-box`、受信任的 PATH 程序及脚本准备的独立内核。非标准位置可在启用时用 `BUDS_SING_BOX_BIN=/绝对路径/sing-box buds hy2 warp enable` 指定。
+先在服务器上运行 `buds hy2 warp doctor`（**B → 4 → 1**）。它会检查 TUN、DNS、内核、WireGuard 配置和已有路由。脚本可识别活动 sing-box 服务、`/etc/s-box/sing-box`、受信任的 PATH 程序及脚本准备的独立内核。非标准位置可在启用时用 `BUDS_SING_BOX_BIN=/绝对路径/sing-box buds hy2 warp enable` 指定。
 
 ```bash
 buds hy2 warp doctor           # 启用前诊断
@@ -134,12 +134,12 @@ buds hy2 warp disable          # 关闭分流
 
 `setup`在 x86_64 和 ARM64 上可按固定 SHA-256 校验下载 sing-box 和 wgcf，保存在`/etc/buds-hy2/warp-tools`。其他架构可先安装适配的内核和 wgcf，或用`buds hy2 warp enable /实际路径/warp.conf`导入独立配置。wgcf 是社区工具，首次注册需在服务器终端阅读并确认条款。不要重复使用正在运行的 WireGuard 私钥；如需为 buds-HY2 单独注册，执行`buds hy2 warp setup --new-profile`。脚本会检查常见 sing-box 配置中的重复身份。
 
-服务器另有 sing-box 服务时，可以选 **B → 9** 或运行 `buds hy2 warp setup --managed-core` 下载独立内核。新启用的 buds-HY2 分流优先使用这个内核，原有 sing-box 实例继续用自己的配置运行。若分流已经启用，先选 **B → 5** 停止专用分流，再选 **B → 13** 启用，即可切换内核。
+服务器另有 sing-box 服务时，可以选 **B → 4 → 4** 或运行 `buds hy2 warp setup --managed-core` 下载独立内核。新启用的 buds-HY2 分流优先使用这个内核，原有 sing-box 实例继续用自己的配置运行。若分流已经启用，先选 **B → 5** 停止专用分流，再选 **B → 4 → 8** 启用，即可切换内核。
 
 如果诊断发现`/etc/resolv.conf`是只含公网 nameserver 的静态文件，可在服务器终端以 root 执行`buds hy2 warp dns-switch`。脚本备份原文件、保留原上游并短暂重启解析服务。查询验证失败时会尝试恢复原配置。以后需要撤销时先执行`buds hy2 warp disable`，再执行`buds hy2 warp dns-restore`。带搜索域、解析选项、容器挂载或其他 DNS 管理器的主机，请按本机管理方式配置 systemd-resolved。OpenRC 或无 systemd 的环境仍可使用 HY2 基础功能。容器启用 WARP 需由宿主机提供 TUN 和网络管理权限。
 内置清单只包含Google系列服务，显式覆盖搜索、Play、谷歌学术、YouTube、Gemini（含 `gemini.google.com`、`aistudio.google.com`、`notebooklm.google.com` 等）及相关资源域名。ChatGPT、Claude、GitHub和x.com默认沿用原有出口。列入清单的域名由专用解析器分配虚拟IPv4或IPv6地址，sing-box通过WARP查询真实地址并转发TCP或UDP。
 
-选择 **B → 3**即可管理域名，支持自定义增删改、批量导入、**域名命中查询**以及**常用分组快捷预设**（例如仅让 Gemini / AI Studio 走 WARP 解锁“送中”，保留 Google 搜索与 YouTube 走本机原生高速出口）。命令行示例：
+选择 **B → 2**即可管理域名，支持自定义增删改、批量导入、**域名命中查询**以及**常用分组快捷预设**（例如仅让 Gemini / AI Studio 走 WARP 解锁“送中”，保留 Google 搜索与 YouTube 走本机原生高速出口）。命令行示例：
 
 ```bash
 buds hy2 warp domains list                                  # 查看当前清单，每行一个域名
@@ -157,17 +157,17 @@ buds hy2 warp domains reset                                 # 恢复内置 Googl
 一条规则匹配该域名及其所有子域名。例如，把`google.com`改成`scholar.google.com`后，谷歌学术与独立列出的`gemini.google.com`仍走WARP，`www.google.com`恢复原出口。若清单覆盖了本机节点/网站域名，脚本会明确提示避免回环。一个服务可能使用多个独立域名，例如YouTube的视频请求还会访问`googlevideo.com`。
 
 **日常分段检测与真实节点验收**：
-- 服务端分流检测用 **B → 2** 或 `buds hy2 warp check`。它独立执行 WARP 隧道探针、系统内核选路、原生出口对照、Google/YouTube 双栈探测（双栈模式下按入站虚拟地址族独立校验 IPv4 与 IPv6 链路，自动区分首次超时重试成功与持续失败）以及 Gemini 页面地区检查；某一项失败不会跳过后续检查，最后输出分段汇总，全过程不重启服务。
-- 分流自愈修复用 **B → 14** 或 `buds hy2 warp repair`。除同步托管脚本、看门狗定时器与跳跃源端口保护外，它会在选路缺失时优先无中断重挂载路由与解析域，在业务探测失败时自动轮换备用端口重建会话；若确认当前 WARP 节点某一地址族（如 IPv4）持续阻塞而另一地址族（如 IPv6）正常，会自动将全局分流收敛至健康地址族并复测闭环（可用 `buds hy2 warp egress-family [auto|ipv4|ipv6]` 查看或手动指定）。
+- 服务端分流检测用 **B → 1** 或 `buds hy2 warp check`。它独立执行 WARP 隧道探针、系统内核选路、原生出口对照、Google/YouTube 双栈探测（双栈模式下按入站虚拟地址族独立校验 IPv4 与 IPv6 链路，自动区分首次超时重试成功与持续失败）以及 Gemini 页面地区检查；某一项失败不会跳过后续检查，最后输出分段汇总，全过程不重启服务。
+- 分流自愈修复用 **B → 4 → 9** 或 `buds hy2 warp repair`。除同步托管脚本、看门狗定时器与跳跃源端口保护外，它会在选路缺失时优先无中断重挂载路由与解析域，在业务探测失败时自动轮换备用端口重建会话；自动双栈模式下，若确认当前 WARP 节点某一地址族（如 IPv4）持续阻塞而另一地址族（如 IPv6）正常，会自动将全局分流收敛至健康地址族并复测闭环（可用 `buds hy2 warp egress-family [auto|ipv4|ipv6]` 查看或手动指定）。
 - 真实节点端到端验收用首页 **V** 或 `buds hy2 verify [main|节点名|all]`。脚本在临时目录拉起一次性官方客户端连接节点实际监听地址，校验本机防火墙放行与端口跳跃 `PREROUTING` 重定向规则，实测普通域名直连出口、目标域名分流报文经 `buds-warp0` 隧道转发以及同机网站共存状态，不中断任何现有客户端连接。
 
-**已有服务器升级**可在首页按U更新，随后进入B区第15项在线刷新保护。命令行先执行`buds hy2 update`，再运行`buds hy2 nodes reserve-ports`。已启用托管WARP的机器可以执行`buds hy2 warp refresh`，刷新下次启动和巡检使用的文件，当前进程和会话继续运行。早于1.7.3且还没有看门狗单元的安装，可在维护时段使用B区第14项或`buds hy2 warp repair`补齐单元并修复分流，必要时会重启WARP。
+**已有服务器升级**可在首页按U更新，随后进入B → 4 → 10在线刷新保护。命令行先执行`buds hy2 update`，再运行`buds hy2 nodes reserve-ports`。已启用托管WARP的机器可以执行`buds hy2 warp refresh`，刷新下次启动和巡检使用的文件，当前进程和会话继续运行。早于1.7.3且还没有看门狗单元的安装，可在维护时段使用B → 4 → 9或`buds hy2 warp repair`补齐单元并修复分流，必要时会重启WARP。
 
 **自动恢复**由`buds-warp-watch.timer`每五分钟执行。出口探针正常但Google或YouTube某个地址族异常时，巡检记录失败并保留会话。探针两次失败后会核对已选业务和原生网络；同一WARP会话跨两轮都满足重启条件时才尝试重连。启动阶段有独立的握手探测。对使用默认UDP 2408的Cloudflare入口，启动探测持续失败后，下次启动会尝试同一地址的500、1701、4500，依次循环。原始WireGuard配置继续保留。上游或线路持续不可用时，备用端口也可能失败。[Cloudflare入口及端口说明](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/deployment/firewall/)
 
 **端口跳跃**会在Linux上安装UDP重定向规则。新装和改端口时先保留跳跃范围，再启用规则，旧范围在切换成功后回收。若范围中已有其他UDP套接字、内核拒绝保留，或新范围会过度挤占临时端口，操作会停止并提示换用较小范围或单端口。脚本记录自己新增的保留范围，遇到其他工具持久管理同一内核参数时会提示核对。保留范围只影响后续自动分配的端口。[Linux源端口参数说明](https://docs.kernel.org/networking/ip-sysctl.html)
 
-查看本次开机的启动和巡检记录可用`journalctl -b -u buds-warp-split -u buds-warp-watch --no-pager -n 80`。内核维护前后各执行一次B区第2项，再用实际客户端各访问一个分流网站和一个原生出口网站。
+查看本次开机的启动和巡检记录可用`journalctl -b -u buds-warp-split -u buds-warp-watch --no-pager -n 80`。内核维护前后各执行一次B区第1项，再用实际客户端各访问一个分流网站和一个原生出口网站。
 
 批量导入时可每行写一个域名，支持空行和`#`注释，空文件表示清空。脚本统一大小写并去重。可先用`buds hy2 warp domains list > /root/my-domains.txt`导出、编辑，再导入。配置保存在`/etc/buds-hy2/warp-domains`，关闭分流、重启和升级CLI后继续保留。在线修改若改变实际生效的分流规则，会重启专用WARP服务，已有WARP连接需要重连；新规则启动失败时脚本会尝试恢复原清单和服务。
 

@@ -151,7 +151,7 @@ INPUT
         nodes = output.split("A 节点管理", 1)[1].split("B WARP 分流管理", 1)[0]
         warp = output.split("B WARP 分流管理", 1)[1].split("C 端口与防火墙", 1)[0]
         ports_sec = output.split("C 端口与防火墙", 1)[1].split("U. 更新脚本", 1)[0]
-        for menu, n in ((nodes, 14), (warp, 15), (ports_sec, 6)):
+        for menu, n in ((nodes, 14), (warp, 5), (ports_sec, 6)):
             self.assertEqual(list(map(int, re.findall(r"\b(\d+)\. ", menu))), list(range(1, n + 1)))
 
     def test_panel_logo_and_numbered_grid_at_different_widths(self):
@@ -552,11 +552,11 @@ warp_manage() {
     [[ "$1" != check ]]
 }
 nodes_manage() { echo "nodes $*" >> "$ACTION_FILE"; }
-warp_menu_begin() { echo wizard >> "$ACTION_FILE"; }
+warp_menu_begin() { echo wizard >> "$ACTION_FILE"; mkdir -p "$WARP_DIR"; }
 warp_menu <<'INPUT'
+5
 1
 2
-3
 1
 2
 example.org one.test
@@ -576,32 +576,36 @@ n
 6
 y
 0
-4
+3
 ipv6
 5
 n
 5
 y
+4
+11
+auto
+1
+2
+3
+4
+5
 6
+n
+6
+y
 7
+n
+7
+y
 8
-9
-10
-11
-n
-11
-y
-12
-n
-12
-y
-13
 
-14
+9
 n
-14
+9
 y
-15
+10
+0
 0
 INPUT
 ''')
@@ -611,9 +615,9 @@ INPUT
         self.assertEqual(self.actions().splitlines(), [
             "wizard", "check", "domains list", "domains add example.org one.test",
             "domains remove example.org", "domains replace one.test two.test",
-            "domains import /tmp/example", "domains reset", "gemini-family", "gemini-family ipv6",
-            "disable", "doctor", "status", "setup", "setup --managed-core", "setup --new-profile",
-            "dns-switch", "dns-restore", "enable ", "repair", "nodes reserve-ports",
+            "domains import /tmp/example", "domains reset", "egress-family ipv6",
+            "disable", "gemini-family", "gemini-family auto", "doctor", "status", "setup", "setup --managed-core", "setup --new-profile",
+            "dns-switch", "dns-restore", "enable ", "repair", "nodes reserve-ports", "refresh",
         ])
 
     def test_warp_wizard_reverts_only_dns_it_changed_for_this_attempt(self):
@@ -1143,7 +1147,7 @@ systemctl() {
         show) echo not-found ;;
         enable) shift; for unit in "$@"; do ln -f "$unit" "$SANDBOX/etc/systemd/system/${unit##*/}"; done ;;
         start|restart)
-            (cd "$WARP_DIR" && python3 policy.py render base.json ../warp-domains .) || return 1
+            (cd "$WARP_DIR" && python3 policy.py render base.json ../warp-domains . ../warp-gemini-family ../warp-egress-family) || return 1
             if [[ -e "$SANDBOX/fail-once" ]]; then rm "$SANDBOX/fail-once"; return 1; fi
             touch "$SANDBOX/active" ;;
         stop) rm -f "$SANDBOX/active" ;;
@@ -1166,6 +1170,7 @@ warp_manage domains list > "$SANDBOX/policy"
 if warp_manage domains add 'https://wrong.example/path' accepted.example; then exit 9; fi
 if grep -Fxq accepted.example "$WARP_LIST"; then exit 9; fi
 warp_manage enable "$profile_path"
+[[ $(cat "$WARP_EGRESS_FAMILY") == ipv4 ]] || exit 9
 [[ -s "$WARP_DIR/config.json" && -e "$unit_path" && -e "$SANDBOX/active" ]]
 [[ -e "$SANDBOX/etc/systemd/system/$WARP_TIMER" && -e "$SANDBOX/etc/systemd/system/$WARP_WATCH" && -x "$WARP_DIR/healthcheck" ]]
 python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["endpoints"][0]["peers"][0].update(address="192.0.2.1",port=500); open(p,"w").write(json.dumps(c))' "$WARP_DIR/config.json"
