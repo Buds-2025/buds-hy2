@@ -2316,7 +2316,7 @@ for existing in (Path("/etc/s-box/sb.json"), Path("/etc/sing-box/config.json")):
         continue
     for entry in config.get("endpoints", []) + config.get("outbounds", []):
         if entry.get("type") == "wireguard" and entry.get("private_key") == warp["private_key"]:
-            sys.exit(f"此 WireGuard 身份已配置在 {existing}。请运行 buds hy2 warp setup --new-profile 生成独立身份。")
+            sys.exit(f"此 WireGuard 身份已配置在 {existing}。请为本服务选择独立的 WireGuard 配置，并核对私钥未与其他实例共用。")
 with open(domain_file) as f:
     domains = f.read().split()
 families = {ipaddress.ip_interface(a).version for a in addresses}
@@ -3214,7 +3214,7 @@ warp_manage() (
                 elif (( network_failed == 0 && gemini_rc >= 2 && gemini_rc <= 4 )); then
                     echo "网络探测通过，Gemini 地区检查未通过。请按上方地址族和页面结果核对。" >&2
                 elif [[ "$action" == repair ]]; then
-                    echo "自动修复已尝试重建会话与切换出口，但仍有环节异常（见上方分段定位）；请检查宿主机 UDP 出站或用 buds hy2 warp setup --new-profile 更换凭据。" >&2
+                    echo "仍有检查项异常。请根据上方分段结果排查；若隧道失败，请用 buds hy2 warp status 查看日志并核对宿主机 UDP 出站。" >&2
                 else
                     echo "部分环节异常（见上方分段结果），检测模式未重启运行中服务；可执行 buds hy2 warp repair（或 B → 4 → 9）自动自愈修复。" >&2
                 fi

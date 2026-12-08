@@ -132,7 +132,7 @@ buds hy2 warp check            # 检查分流和实际 WARP 出口
 buds hy2 warp disable          # 关闭分流
 ```
 
-`setup`在 x86_64 和 ARM64 上可按固定 SHA-256 校验下载 sing-box 和 wgcf，保存在`/etc/buds-hy2/warp-tools`。其他架构可先安装适配的内核和 wgcf，或用`buds hy2 warp enable /实际路径/warp.conf`导入独立配置。wgcf 是社区工具，首次注册需在服务器终端阅读并确认条款。不要重复使用正在运行的 WireGuard 私钥；如需为 buds-HY2 单独注册，执行`buds hy2 warp setup --new-profile`。脚本会检查常见 sing-box 配置中的重复身份。
+`setup`在 x86_64 和 ARM64 上可按固定 SHA-256 校验下载 sing-box 和 wgcf，保存在`/etc/buds-hy2/warp-tools`。其他架构可先安装适配的内核和 wgcf，或用`buds hy2 warp enable /实际路径/warp.conf`导入独立配置。wgcf 是社区工具，首次注册需在服务器终端阅读并确认条款。不要重复使用正在运行的 WireGuard 私钥；`buds hy2 warp setup --new-profile`用于准备专用配置。已有专用配置时会复用；缺少配置时优先用已有注册记录生成，缺少注册记录时才注册。此命令不会强制轮换或撤销已有凭据。脚本会检查常见 sing-box 配置中的重复身份。
 
 服务器另有 sing-box 服务时，可以选 **B → 4 → 4** 或运行 `buds hy2 warp setup --managed-core` 下载独立内核。新启用的 buds-HY2 分流优先使用这个内核，原有 sing-box 实例继续用自己的配置运行。若分流已经启用，先选 **B → 5** 停止专用分流，再选 **B → 4 → 8** 启用，即可切换内核。
 
