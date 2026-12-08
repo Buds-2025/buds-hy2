@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -403,6 +404,33 @@ test ! -s domains
         if os.environ.get("BUDS_TEST_SING_BOX"):
             subprocess.run([os.environ["BUDS_TEST_SING_BOX"], "check", "-c", "config.json"],
                            cwd=root, check=True, capture_output=True)
+
+    def test_gemini_region_and_request_count(self):
+        function = self.sources["buds"].split("warp_gemini_check() {", 1)[1]
+        probe = function.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        family = self.directory / "family"
+        family.write_text("ipv4")
+        for status, tag, curl_rc, has_ipv4, expected, calls in (
+            (200, "USA", 0, True, 0, 1),
+            (200, "CHN", 0, True, 2, 1),
+            (200, "", 0, True, 3, 1),
+            (302, "USA", 0, True, 3, 1),
+            (0, "", 28, True, 1, 2),
+            (0, "", 0, False, 4, 0),
+        ):
+            with self.subTest(status=status, tag=tag, has_ipv4=has_ipv4):
+                af, addr = ((socket.AF_INET, "198.18.248.1") if has_ipv4 else
+                            (socket.AF_INET6, "fd42:6275:6473:1::8"))
+                dns = [(af, socket.SOCK_STREAM, 6, "", (addr, 443))]
+                response = f'[1,null,null,1,1,"{tag}"]\n{status:03}'.encode()
+                result = subprocess.CompletedProcess([], curl_rc, response)
+                with patch.object(sys, "argv", ["-", str(family)]), \
+                     patch.object(socket, "getaddrinfo", return_value=dns), \
+                     patch.object(subprocess, "run", return_value=result) as curl, \
+                     redirect_stdout(StringIO()), self.assertRaises(SystemExit) as exit_info:
+                    exec(probe, {})
+                self.assertEqual(exit_info.exception.code, expected)
+                self.assertEqual(curl.call_count, calls)
 
     def test_warp_gemini_family_only_changes_selected_names_and_requires_tunnel_family(self):
         python = shlex.quote(Path(sys.executable).as_posix())

@@ -4674,7 +4674,7 @@ warp_tunnel_probe() {
 }
 
 warp_gemini_check() {
-    warp_domain_selected gemini.google.com || return 0
+    warp_domain_selected gemini.google.com || return 5
     python3 -I - "$WARP_GEMINI_FAMILY" <<'PY'
 import ipaddress
 import re
@@ -4695,6 +4695,9 @@ available = {row[0] for row in rows}
 resolved_ips = sorted({row[4][0] for row in rows})
 bypassed = [ip for ip in resolved_ips if not any(ipaddress.ip_address(ip) in n for n in nets)]
 failed = False
+attempted = False
+region_unknown = False
+region_mismatch = False
 if bypassed:
     print(f"Gemini 系统解析绕过 WARP（返回真实地址 {', '.join(bypassed)}），请检查 127.0.0.53 存根与域名清单。", file=sys.stderr)
     failed = True
@@ -4706,6 +4709,7 @@ for family in ("4", "6"):
     if af not in available:
         print(f"Gemini IPv{family} 入口：当前系统或隧道未发布 IPv{family} 虚拟地址。")
         continue
+    attempted = True
     first_timeout = False
     for attempt in (1, 2):
         start = time.monotonic()
@@ -4721,8 +4725,15 @@ for family in ("4", "6"):
             note = "首次超时后重试成功" if attempt == 2 and first_timeout else (f"第{attempt}次成功")
             region = sorted(set(re.findall(rb'\[1,null,null,\d+,\d+,"([A-Z]{3})"', page)))
             code = ", ".join(tag.decode("ascii") for tag in region) or "未知"
-            hint = "（如遇地区受限可在 B → 4 固定另一地址族）" if any(c in ("CHN", "HKG", "MAC", "RUS") for c in region) or code in ("CHN", "HKG") else ""
-            print(f"Gemini IPv{family} 入口：HTTP {http_str}（{note}，{elapsed:.1f} 秒）· 未登录页面地区标记 {code}{hint}")
+            if status[:1] != b"2" or len(region) != 1:
+                region_unknown = True
+                verdict = "地区未知"
+            elif region == [b"USA"]:
+                verdict = "地区符合"
+            else:
+                region_mismatch = True
+                verdict = "地区异常"
+            print(f"Gemini IPv{family} 入口：HTTP {http_str}（{note}，{elapsed:.1f} 秒）· 未登录页面地区标记 {code} · {verdict}（预期 USA）")
             break
         if result.returncode == 28:
             first_timeout = True
@@ -4734,7 +4745,15 @@ for family in ("4", "6"):
         print(f"Gemini IPv{family} 入口：连续 2 次请求失败。")
         failed = True
 print("说明：以上为未登录页面检测结果；账号登录态与地区权益请在真实会话中确认。")
-sys.exit(int(failed))
+if failed:
+    sys.exit(1)
+if not attempted:
+    sys.exit(4)
+if region_mismatch:
+    sys.exit(2)
+if region_unknown:
+    sys.exit(3)
+sys.exit(0)
 PY
 }
 
@@ -4916,8 +4935,16 @@ warp_manage() (
             [[ -z "$rep_file" ]] || rm -f -- "$rep_file"
             warp_check_ephemeral_overlap
             if [[ -s "$WARP_DIR/domains" ]]; then
-                st_gemini="通过"
-                warp_gemini_check || { failed=1; st_gemini="失败"; }
+                local gemini_rc=0 network_failed="$failed"
+                warp_gemini_check || gemini_rc=$?
+                case "$gemini_rc" in
+                    0) st_gemini="通过（地区符合 USA）" ;;
+                    2) st_gemini="地区异常（预期 USA）"; failed=1 ;;
+                    3) st_gemini="地区未知"; failed=1 ;;
+                    4) st_gemini="未完成检查（无可测地址）"; failed=1 ;;
+                    5) st_gemini="跳过（未启用分流）" ;;
+                    *) st_gemini="连接或选路失败"; failed=1 ;;
+                esac
                 printf '诊断汇总 → WARP隧道:%s · 系统选路:%s · 原生对照:%s · Google/YouTube:%s · Gemini:%s\n' \
                     "$st_tunnel" "$st_routes" "$st_trace" "$st_target" "$st_gemini"
                 if (( failed == 0 )); then
@@ -4926,6 +4953,8 @@ warp_manage() (
                     else
                         echo "分流规则和抽查的出口连通（如需验证真实 HY2 节点握手与分流，可运行 buds hy2 verify）。"
                     fi
+                elif (( network_failed == 0 && gemini_rc >= 2 && gemini_rc <= 4 )); then
+                    echo "网络探测通过，Gemini 地区检查未通过。请按上方地址族和页面结果核对。" >&2
                 elif [[ "$action" == repair ]]; then
                     echo "自动修复已尝试重建会话与切换出口，但仍有环节异常（见上方分段定位）；请检查宿主机 UDP 出站或用 buds hy2 warp setup --new-profile 更换凭据。" >&2
                 else
