@@ -16,7 +16,7 @@ OVERRIDE_DIR="/etc/systemd/system/hysteria-server.service.d"
 OVERRIDE_FILE="${OVERRIDE_DIR}/override.conf"
 SERVICE_FILE="/etc/systemd/system/hysteria-server.service"
 SYSCTL_FILE="/etc/sysctl.d/99-hysteria-performance.conf"
-SCRIPT_VERSION="1.8.4"
+SCRIPT_VERSION="1.9.0"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
 
@@ -1746,7 +1746,7 @@ set -e
 CONFIG_DIR="/etc/hysteria"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 CLIENT_CONFIG_FILE="${CONFIG_DIR}/client.yaml"
-SCRIPT_VERSION="1.8.4"
+SCRIPT_VERSION="1.9.0"
 BUDS_CLI="/usr/local/bin/buds"
 HY2_CLI="/usr/local/bin/hy2"
 UPDATE_URL="https://raw.githubusercontent.com/Buds-2025/buds-hy2/main/buds"
@@ -3897,7 +3897,7 @@ warp_edit_domains() (
         egress-family)
             if [[ $# == 0 ]]; then
                 local cur_egress auto_note=""
-                cur_egress=$(cat "$egress" 2>/dev/null || printf auto)
+                cur_egress=$(warp_egress_setting)
                 if [[ "$cur_egress" == auto && -f "$WARP_DIR/fallback-family" ]]; then
                     auto_note=$(python3 -I - "$WARP_DIR/fallback-family" <<'PY' 2>/dev/null || true
 import json, sys
@@ -4669,7 +4669,7 @@ warp_tunnel_probe() {
         return 0
     fi
     echo "无法通过 WARP 隧道确认 Cloudflare 出口，请检查 WireGuard 配置和 UDP 连通性。" >&2
-    echo "可用 buds hy2 warp status 查日志；维护时段可选 B 区第 14 项修复。" >&2
+    echo "可用 buds hy2 warp status 查日志；维护时段可选 B → 4 → 9修复。" >&2
     return 1
 }
 
@@ -4832,7 +4832,7 @@ warp_manage() (
             fi
             # 服务未运行（含重启限额停住）：清除状态后启动，启动过程由 link-up 验证隧道。
             if ! systemctl is-active --quiet "$WARP_UNIT"; then
-                [[ "$action" == repair ]] || { echo "WARP 服务未运行。B 区第 14 项可修复。" >&2; return 1; }
+                [[ "$action" == repair ]] || { echo "WARP 服务未运行。B → 4 → 9可修复。" >&2; return 1; }
                 systemctl reset-failed "$WARP_UNIT" 2>/dev/null || true
                 systemctl start "$WARP_UNIT" || {
                     echo "WARP 服务启动失败。请用 buds hy2 warp status 查看状态和启动日志。" >&2
@@ -4853,7 +4853,7 @@ warp_manage() (
             fi
             if [[ -s "$WARP_DIR/domains" ]] && ! grep -Fq '"198.18.240.3/32"' "$WARP_DIR/config.json"; then
                 if [[ "$action" == check ]]; then
-                    echo "旧配置缺少出口探针。请在维护时段选择 B 区第 14 项更新并验证。" >&2
+                    echo "旧配置缺少出口探针。请在维护时段选择 B → 4 → 9更新并验证。" >&2
                     return 1
                 fi
                 systemctl restart "$WARP_UNIT" || return 1
@@ -4958,7 +4958,7 @@ warp_manage() (
                 elif [[ "$action" == repair ]]; then
                     echo "自动修复已尝试重建会话与切换出口，但仍有环节异常（见上方分段定位）；请检查宿主机 UDP 出站或用 buds hy2 warp setup --new-profile 更换凭据。" >&2
                 else
-                    echo "部分环节异常（见上方分段结果），检测模式未重启运行中服务；可执行 buds hy2 warp repair（或 B → 14）自动自愈修复。" >&2
+                    echo "部分环节异常（见上方分段结果），检测模式未重启运行中服务；可执行 buds hy2 warp repair（或 B → 4 → 9）自动自愈修复。" >&2
                 fi
             else
                 echo "域名清单为空，当前流量使用原有出口。"
@@ -4980,6 +4980,11 @@ warp_manage() (
     mkdir -p "$(dirname "$WARP_DIR")" && mkdir "$WARP_DIR" || return 1
     touch "$WARP_DIR/.buds-managed" || { rmdir "$WARP_DIR"; return 1; }
     trap 'rc=$?; if ((rc)); then warp_remove || echo "清理未完成，请运行 buds hy2 warp disable。" >&2; fi' EXIT
+    # A missing setting on an existing deployment means legacy auto. Set the
+    # default only on first enable, preserving any explicitly selected family.
+    if [[ ! -e "$WARP_EGRESS_FAMILY" ]]; then
+        printf 'ipv4\n' > "$WARP_EGRESS_FAMILY" || return 1
+    fi
     warp_files "$profile" "$binary" "$version" || return 1
     warp_watch_links || return 1
     if ! systemctl enable "$WARP_DIR/$WARP_UNIT" "$WARP_DIR/$WARP_TIMER" || ! systemctl start "$WARP_UNIT"; then
@@ -8258,50 +8263,37 @@ warp_menu_begin() {
     fi
 }
 
-warp_options() {
-    panel_choices "$C_CYAN" "$1" '一键安装并启用' '检测分流和出口' '管理分流域名' 'Gemini 出口地址族' \
-        '关闭分流' '启用前诊断' '服务状态和日志' '准备依赖' '安装独立内核' '准备 WARP 配置' \
-        '迁移系统 DNS' '恢复原 DNS' '使用已有配置启用' '修复分流服务' '在线刷新保护脚本'
+warp_egress_setting() {
+    if [[ -s "$WARP_EGRESS_FAMILY" ]]; then cat "$WARP_EGRESS_FAMILY"
+    elif [[ -d "$WARP_DIR" ]]; then echo auto
+    else echo ipv4
+    fi
 }
 
-warp_menu() {
+warp_options() {
+    local lifecycle="安装并启用分流"
+    if [[ -d "$WARP_DIR" ]]; then lifecycle="关闭已配置的分流"; fi
+    panel_choices "$C_CYAN" "$1" '检测分流与 Gemini 地区' '管理分流域名' '修改名单出口策略' '诊断与维护' "$lifecycle"
+}
+
+warp_maintenance_menu() {
     local choice profile confirm
     while true; do
         panel_clear
-        panel_section "$C_CYAN" 'B WARP 分流管理'
-        if systemctl is-active --quiet "$WARP_UNIT" 2>/dev/null; then
-            echo "WARP 分流正在运行。"
-        elif [[ -d "$WARP_DIR" ]]; then
-            echo "WARP 服务未运行，可选择 6 检查或用 buds hy2 warp status 查看日志。"
-        else
-            echo "WARP 分流未启用。首次使用可选择 1 按提示完成，也可分步操作。"
-        fi
-        echo '设置由所有节点共用。首次使用选 1，检查实际出口选 2。'
-        warp_options "$(panel_width)"
-        echo '  0. 返回首页'
-        read -rp 'B 区操作编号（0–15）：' choice || return 0
+        panel_section "$C_CYAN" 'WARP 诊断与维护'
+        panel_choices "$C_CYAN" "$(panel_width)" '环境诊断' '服务状态和日志' '准备依赖' '安装独立 sing-box' '准备 WARP 配置' \
+            '迁移系统 DNS' '恢复原 DNS' '使用已有配置启用' '修复分流服务' '刷新端口保护与托管文件' 'Gemini 单独选路'
+        echo '  0. 返回分流管理'
+        read -rp '维护编号（0–11）：' choice || return 0
         case "$choice" in
-            1) warp_menu_begin || echo "引导未完成，可选择 6 检查并按提示重试。" ;;
-            2) warp_manage check || true ;;
-            3) warp_domains_menu; continue ;;
-            4)
-                warp_manage gemini-family || true
-                echo '通常选 auto。若第 2 项检测到只有一个入口地区合适，输入对应的 ipv4 或 ipv6。'
-                read -rp '输入 auto、ipv4 或 ipv6（更改需要短暂重启 WARP，回车返回）: ' profile || return 0
-                if [[ -n "$profile" ]]; then warp_manage gemini-family "$profile" || true; fi
-                ;;
-            5)
-                read -rp '关闭后所有节点的目标域名都将回到原有出口。确认关闭？[y/N] ' confirm || return 0
-                if [[ "${confirm,,}" == y ]]; then warp_manage disable || echo "关闭未完成，请参照上方提示。"
-                else echo '已取消关闭。'; fi ;;
-            6) warp_manage doctor || true ;;
-            7) warp_manage status || true ;;
-            8) warp_manage setup || echo "准备依赖未完成，请参照上方提示。" ;;
-            9) warp_manage setup --managed-core || echo "独立内核准备未完成，请参照上方提示。" ;;
-            10) echo '已有可用的专用配置时会沿用它。需要注册时会提示确认。'
+            1) warp_manage doctor || true ;;
+            2) warp_manage status || true ;;
+            3) warp_manage setup || echo "准备依赖未完成，请参照上方提示。" ;;
+            4) warp_manage setup --managed-core || echo "独立内核准备未完成，请参照上方提示。" ;;
+            5) echo '已有可用的专用配置时会沿用它。需要注册时会提示确认。'
                warp_manage setup --new-profile || echo '配置未就绪，请查看上方提示。' ;;
-            11|12)
-                if [[ "$choice" == 11 ]]; then
+            6|7)
+                if [[ "$choice" == 6 ]]; then
                     read -rp "迁移系统 DNS 到本机存根，会短暂重启解析服务。确认？[y/N] " confirm || return 0
                     if [[ "${confirm,,}" == y ]]; then
                         warp_manage dns-switch || echo "DNS 迁移未完成，请参照上方提示。"
@@ -8317,20 +8309,61 @@ warp_menu() {
                     fi
                 fi
                 ;;
-            13)
+            8)
                 read -rp "输入服务器上的 WireGuard .conf 路径；已有配置直接回车自动查找： " profile || return 0
-                warp_manage enable "$profile" || echo "启用未完成，可选择 6 查看启用条件。"
+                warp_manage enable "$profile" || echo "启用未完成，可选择 1 查看启用条件。"
                 ;;
-            14)
+            9)
                 read -rp '修复会更新托管文件，必要时重启 WARP，已有分流连接可能中断。继续？[y/N] ' confirm || return 0
                 if [[ "${confirm,,}" == y ]]; then warp_manage repair || echo "修复未完成，请查看上方诊断。"; fi ;;
-            15)
+            10)
                 if nodes_manage reserve-ports; then
                     if [[ -d "$WARP_DIR" ]]; then warp_manage refresh || echo "分流保护文件刷新失败。"
                     else echo "已检查节点端口。WARP 尚未启用。"; fi
                 else echo "源端口保护检查失败，请处理上方提示后重试。"; fi ;;
+            11)
+                warp_manage gemini-family || true
+                echo 'auto 跟随名单。指定 ipv4 或 ipv6 后，Gemini 将单独选路。'
+                read -rp '输入 auto、ipv4 或 ipv6（更改需要短暂重启 WARP，回车返回）: ' profile || return 0
+                if [[ -n "$profile" ]]; then warp_manage gemini-family "$profile" || true; fi
+                ;;
             0|"") return 0 ;;
-            *) echo "请输入 B 区的 1–15，或输入 0 返回首页。" ;;
+            *) echo '请输入 0–11。' ;;
+        esac
+        panel_pause '维护' || return 0
+    done
+}
+
+warp_menu() {
+    local choice profile confirm state count gemini
+    while true; do
+        panel_clear
+        panel_section "$C_CYAN" 'B WARP 分流管理'
+        state="未启用"
+        if systemctl is-active --quiet "$WARP_UNIT" 2>/dev/null; then state="运行中"
+        elif [[ -d "$WARP_DIR" ]]; then state="已配置，服务停止"
+        fi
+        count=$(warp_current_domains | awk 'NF {n++} END {print n+0}')
+        gemini=$(cat "$WARP_GEMINI_FAMILY" 2>/dev/null || echo auto)
+        [[ "$gemini" != auto ]] || gemini="跟随名单"
+        echo "状态：$state｜名单：${count}条｜出口策略：$(warp_egress_setting)｜Gemini：$gemini"
+        warp_options "$(panel_width)"
+        echo '  0. 返回首页'
+        read -rp 'B 区操作编号（0–5）：' choice || return 0
+        case "$choice" in
+            1) warp_manage check || true ;;
+            2) warp_domains_menu; continue ;;
+            3) echo "当前名单策略：$(warp_egress_setting)。更改可能短暂重启 WARP。"
+               read -rp 'ipv4（默认）、ipv6 或 auto（自动），回车返回：' profile || return 0
+               if [[ -n "$profile" ]]; then warp_manage egress-family "$profile" || true; fi ;;
+            4) warp_maintenance_menu; continue ;;
+            5) if [[ -d "$WARP_DIR" ]]; then
+                   read -rp '关闭后名单域名将回到原有出口。确认关闭？[y/N] ' confirm || return 0
+                   if [[ "${confirm,,}" == y ]]; then warp_manage disable || true; else echo '已取消关闭。'; fi
+               else warp_menu_begin || echo '启用未完成，请进入诊断与维护。'
+               fi ;;
+            0|"") return 0 ;;
+            *) echo '请输入 0–5。' ;;
         esac
         panel_pause 'B 区' || return 0
     done
